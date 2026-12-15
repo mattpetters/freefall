@@ -797,3 +797,39 @@ def test_push_to_talk_handoff_and_duplicate_end_do_not_submit_stale_audio():
         await s.close()
 
     asyncio.run(run())
+
+
+def test_stalled_capture_restarts_once_and_never_uses_old_frame():
+    from freefall.live.agent import LiveAgent
+    from freefall.decide.base import Answer
+
+    async def run(recovered):
+        s, _ = local_session()
+        s.capabilities.update({"live.refreshCapture", "live.focus"})
+        requests, inspected = [], []
+
+        async def request(key, kind, timeout, **kwargs):
+            requests.append(kind)
+            return {"status": "dock" if kind == "live.openApp" else "restarting"}
+
+        async def wait(predicate, timeout):
+            if recovered and requests[-1] == "live.refreshCapture":
+                f = s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now() + 0.5))
+                assert predicate(f)
+                return f
+            return None
+
+        class Visual:
+            async def decide(self, questions, *, images):
+                inspected.append(images[0].seq)
+                return [Answer("foreground", "predicate", probability=0.96)]
+
+        s.request, s.ring.wait_for = request, wait
+        agent = LiveAgent(s, FakeLiveBackend(), None, Visual())
+        result = await agent._open_app("Dia", restore=True)
+        assert requests == ["live.openApp", "live.refreshCapture"]
+        assert inspected == ([2] if recovered else [])
+        assert result["ok"] == recovered
+
+    asyncio.run(run(True))
+    asyncio.run(run(False))

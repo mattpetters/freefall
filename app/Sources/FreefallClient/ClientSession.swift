@@ -562,6 +562,17 @@ public final class ClientSession {
             }
         case EventType.axQuery:
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
+        case "live.refreshCapture":
+            guard let data = try? env.payload([String: String].self), let key = data["query_id"] else { return }
+            guard config.captureEnabled, connection.isOpen, !stopped,
+                  live?.provider?.hasPrefix("local:") == true, let app = expectedApp,
+                  !app.isTerminated, Apps.frontmost == app else {
+                send("live.focusResult", ["query_id": key, "status": "capture target unavailable"])
+                return
+            }
+            capturer?.stop()
+            startCapture(retries: 0)
+            send("live.focusResult", ["query_id": key, "status": "restarting"])
         case "live.verifyWindow":
             if let data = try? env.payload([String: String].self), let key = data["query_id"] {
                 verifyLiveWindow(key, submit: data["submit"] == "yes")

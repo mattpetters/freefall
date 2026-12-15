@@ -453,7 +453,16 @@ class LiveAgent:
         ok = status in {"dock", "launch", "already_front"}
         if ok and (status != "already_front" or "live.focus" in self.s.capabilities):
             after = self.s.clock.now() + 0.2
-            frame = await self.s.ring.wait_for(lambda f: f.t > after, timeout=5)
+            refresh = "live.refreshCapture" in self.s.capabilities
+            frame = await self.s.ring.wait_for(lambda f: f.t > after, timeout=1.5 if refresh else 5)
+            if frame is None and refresh and not self.closed:
+                key = "capture_" + uuid.uuid4().hex
+                reply = await self.s.request(key, "live.refreshCapture", 1, query_id=key)
+                restarting = (reply or {}).get("status") == "restarting"
+                print(f"Live capture restart={restarting} last_frame={self.s.ring.seq}", file=sys.stderr, flush=True)
+                if restarting:
+                    since = self.s.clock.now()
+                    frame = await self.s.ring.wait_for(lambda f: f.t > since, timeout=3)
             if frame is None:
                 ok, status = False, "no fresh capture"
             else:
