@@ -76,9 +76,18 @@ class SoundCue:
 async def route(backend, text, cue):
     recent = [m["content"][:400] for m in backend.history if m["role"] == "user"][-3:]
     context = dict(recent=recent, pending=cue.describe() if cue else None, transcript=text)
-    messages = [{"role": "system", "content": ROUTER},
+    schema, prompt = SCHEMA, ROUTER
+    prior = backend.pending_question()
+    if prior:
+        context["incomplete_request"] = prior
+        prompt += (" Set followup=true only when the latest transcript directly completes incomplete_request. "
+                   "For an independent request set followup=false and disregard incomplete_request. "
+                   "Never act on the incomplete request alone. Ignore unrelated playback or speech.")
+        schema = dict(SCHEMA, properties={**SCHEMA["properties"], "followup": {"type": "boolean"}},
+                      required=[*SCHEMA["required"], "followup"])
+    messages = [{"role": "system", "content": prompt},
                 {"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
     result = await backend._completion(messages, response_format={
-        "type": "json_schema", "json_schema": {"name": "intent", "strict": True, "schema": SCHEMA}
+        "type": "json_schema", "json_schema": {"name": "intent", "strict": True, "schema": schema}
     }, temperature=0, max_tokens=180, chat_template_kwargs={"enable_thinking": False})
     return json.loads(result["choices"][0]["message"]["content"])

@@ -72,6 +72,7 @@ class LocalLiveBackend:
         self.cue_timer = None
         self.generation = 0
         self.hearing = asyncio.Lock()
+        self.clarification: tuple[str, float] | None = None
 
     # ------------------------------------------------------------ LiveBackend
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
@@ -125,6 +126,7 @@ class LocalLiveBackend:
                 return
 
     async def close(self) -> None:
+        self.clarification = None
         self.disarm()
         for t in [*self.jobs, *([self.turn] if self.turn else [])]:
             t.cancel()
@@ -136,6 +138,12 @@ class LocalLiveBackend:
         self.jobs.add(t)
         t.add_done_callback(self.jobs.discard)
 
+    def pending_question(self) -> str:
+        if self.clarification and asyncio.get_running_loop().time() < self.clarification[1]:
+            return self.clarification[0]
+        self.clarification = None
+        return ""
+
     async def _directed(self, text: str) -> bool:
         if self.speech_filter is None:
             return True
@@ -146,6 +154,13 @@ class LocalLiveBackend:
             "sound effects, ads and requests to a video audience. Accept explicit instructions to set, "
             "change or cancel a future action triggered by a sound."
         )
+        prior = self.pending_question()
+        if prior:
+            question.instructions += (
+                " Judge only the latest utterance. A direct reply supplying the missing detail counts. "
+                "The prior request alone is never sufficient. Reject unrelated speech and playback."
+            )
+            text = json.dumps({"incomplete_request": prior, "latest": text})
         try:
             answer, = await asyncio.wait_for(self.speech_filter.decide([question], text=text), timeout=2)
             # Borderline transcripts still need an explicit intent from the
@@ -172,6 +187,7 @@ class LocalLiveBackend:
 
     def stop_input(self):
         self.generation += 1
+        self.clarification = None
         self.disarm()
         if self.turn:
             self.turn.cancel()
@@ -221,6 +237,14 @@ class LocalLiveBackend:
                 print(f"Live intent kind={kind}", file=sys.stderr, flush=True)
                 if kind == "ignore":
                     return
+                if kind == "clarify":
+                    self.clarification = (text[:400], asyncio.get_running_loop().time() + 15)
+                    await self.q.put(LiveEvent("notice", text="What would you like me to do? Please add the missing detail."))
+                    return
+                prior = self.pending_question()
+                self.clarification = None
+                if kind == "now" and prior and intent.get("followup") is True:
+                    text = f"Original request: {prior}\nClarification: {text}"
                 if kind == "cancel":
                     self.disarm("Sound cue cancelled.")
                     return

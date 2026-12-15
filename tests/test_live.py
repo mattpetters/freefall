@@ -833,3 +833,39 @@ def test_stalled_capture_restarts_once_and_never_uses_old_frame():
 
     asyncio.run(run(True))
     asyncio.run(run(False))
+
+
+def test_live_clarification_is_scoped_and_expires():
+    from freefall.live.local import LocalLiveBackend
+    from freefall.audio.stt import FakeSTT
+
+    async def run():
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT("Show me the"))
+        b.cues_enabled = True
+        contexts = []
+        replies = iter([{"kind": "clarify"}, {"kind": "ignore"}, {"kind": "now", "followup": True}])
+
+        async def completion(messages, **options):
+            contexts.append(json.loads(messages[-1]["content"]))
+            return {"choices": [{"message": {"content": json.dumps(next(replies))}}]}
+
+        b._completion = completion
+        await b._heard(bytes(96000))
+        assert b.q.get_nowait().kind == "notice" and b.turn is None
+        b.stt = FakeSTT("background audio")
+        await b._heard(bytes(96000))
+        assert b.q.empty()
+        b.stt = FakeSTT("calendar")
+        await b._heard(bytes(96000))
+        event = b.q.get_nowait()
+        assert event.kind == "transcript_in" and "Show me the" in event.text and "calendar" in event.text
+        assert contexts[-1]["incomplete_request"] == "Show me the"
+        assert not b.pending_question()
+        b.clarification = ("expired", asyncio.get_running_loop().time() - 1)
+        assert not b.pending_question()
+        b.clarification = ("cancelled", asyncio.get_running_loop().time() + 15)
+        b.stop_input()
+        assert not b.pending_question()
+        await b.close()
+
+    asyncio.run(run())
