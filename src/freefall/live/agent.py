@@ -41,6 +41,7 @@ Tools:
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
+- draw(marks): draw on the user's screen to point things out: shape circle, box, arrow, underline or text, each on a "target" description or a "box" [x0,y0,x1,y1] in screenshot pixels, with an optional short "text" label. Use it whenever the user asks where something is, asks to mark, circle or highlight, or when showing beats telling. Shape "clear" removes all marks.
 - say(text): show a short message on screen (for things the user must read).
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
@@ -67,6 +68,24 @@ TOOLS = [
         {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]},
     ),
     ToolSpec(
+        "draw",
+        "Draw marks on the user's screen: circle, box, arrow (points at it), underline, text, or clear.",
+        {
+            "type": "object",
+            "properties": {"marks": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "shape": {"type": "string", "enum": ["circle", "box", "arrow", "underline", "text", "clear"]},
+                    "target": {"type": "string", "description": "Short description of a visible element."},
+                    "box": {"type": "array", "items": {"type": "number"}, "description": "[x0,y0,x1,y1] in screenshot pixels, instead of target."},
+                    "text": {"type": "string", "description": "Optional label, a few words."},
+                },
+                "required": ["shape"],
+            }}},
+            "required": ["marks"],
+        },
+    ),
+    ToolSpec(
         "say",
         "Show a short message to the user on screen.",
         {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
@@ -87,6 +106,8 @@ TOOLS = [
 
 REF = re.compile(r'@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 RAW_TOLERANCE_PX = 16
+MARK_TTL_MS = 12_000
+MARKS = {"circle", "box", "arrow", "underline", "text", "clear"}
 
 
 @dataclass
@@ -315,7 +336,7 @@ class LiveAgent:
     async def _tool(self, ev: LiveEvent) -> None:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
-        handler = {"act": self.tool_act, "find": self.tool_find, "check": self.tool_check, "say": self.tool_say, "task": self.tool_task}.get(ev.name)
+        handler = {"act": self.tool_act, "find": self.tool_find, "check": self.tool_check, "draw": self.tool_draw, "say": self.tool_say, "task": self.tool_task}.get(ev.name)
         try:
             result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
@@ -411,6 +432,51 @@ class LiveAgent:
         if p is None:
             return {"ok": False, "error": "no answer"}
         return {"ok": True, "answer": "yes" if p >= 0.5 else "no", "probability": round(p, 2)}
+
+    async def tool_draw(self, marks: list[dict] | dict = ()) -> dict:
+        """Annotate the screen. Drawing only: nothing is clicked or typed."""
+        if isinstance(marks, dict):
+            marks = [marks]
+        drawn = 0
+        errors: list[str] = []
+        frame = self.s.ring.newest()
+        for m in list(marks)[:12]:
+            shape = m.get("shape")
+            if shape not in MARKS:
+                errors.append(f"unknown shape {shape!r}")
+                continue
+            if shape == "clear":
+                await self.s.emit("ink.draw", shape="clear", params={})
+                drawn += 1
+                continue
+            if frame is None:
+                return {"ok": False, "error": "no screen frame"}
+            box = m.get("box")
+            if box:
+                try:
+                    x0, y0, x1, y1 = (float(v) for v in box)
+                except (TypeError, ValueError):
+                    errors.append("box must be [x0,y0,x1,y1]")
+                    continue
+                x0, x1 = sorted((min(max(x0, 0), frame.width), min(max(x1, 0), frame.width)))
+                y0, y1 = sorted((min(max(y0, 0), frame.height), min(max(y1, 0), frame.height)))
+                if x1 - x0 < 1 or y1 - y0 < 1:
+                    errors.append("box is empty or off screen")
+                    continue
+            else:
+                f = await self.resolver.find(str(m.get("target") or ""), wait_s=0.0) if m.get("target") else None
+                if f is None:
+                    errors.append(f"could not find {m.get('target')!r} on screen")
+                    continue
+                w, h = f.w or 60, f.h or 40
+                x0, y0, x1, y1 = f.x - w / 2, f.y - h / 2, f.x + w / 2, f.y + h / 2
+            params = {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
+            if m.get("text"):
+                params["text"] = str(m["text"])[:60]
+            await self.s.emit("ink.draw", shape=shape, params=params, color="#ff6233", ttl_ms=MARK_TTL_MS)
+            drawn += 1
+        note = {"note": "The user sees the marks; screenshots never show them. Do not draw them again."} if drawn else {}
+        return {"ok": drawn > 0 and not errors, "drawn": drawn} | note | ({"error": "; ".join(errors)} if errors else {})
 
     async def tool_say(self, text: str = "") -> dict:
         await self.s.emit("say", text=text[:300])

@@ -110,7 +110,7 @@ def test_openai_session_update_has_tools_and_vad():
     from freefall.live import TOOLS
 
     s = b.session_update("sys", TOOLS)["session"]
-    assert {t["name"] for t in s["tools"]} == {"act", "find", "check", "say", "task"}
+    assert {t["name"] for t in s["tools"]} == {"act", "find", "check", "draw", "say", "task"}
     assert s["audio"]["input"]["turn_detection"]["interrupt_response"] is True
     assert b.prefers_crops and b.max_fps <= 1
 
@@ -265,8 +265,8 @@ def test_live_start_without_a_key_says_why_and_keeps_the_session(monkeypatch):
     sent = [json.loads(m) for m in ws.sent if isinstance(m, str)]
     states = [m["data"] for m in sent if m["type"] == "live.state"]
     assert [s["on"] for s in states] == [False, False], sent
-    assert states[0]["error"] == "Live is cloud-only: no Gemini API key"
-    assert states[1]["error"] == "Live is cloud-only: no OpenAI API key"
+    assert states[0]["error"] == "Live needs a Gemini API key"
+    assert states[1]["error"] == "Live needs an OpenAI API key"
     assert all(len(s["error"]) <= 40 for s in states)  # the buddy label cuts at 40
     assert not [m for m in sent if m["type"] == "error"]  # no second, vaguer message on top
     assert ws.closed is None
@@ -327,3 +327,137 @@ def test_make_backend_specs():
         assert "unknown live provider" in str(exc)
     else:
         raise AssertionError
+
+
+def test_local_live_hears_acts_and_answers_without_any_cloud():
+    """Mic -> VAD -> local STT -> local chat model tool call -> LiveAgent -> reply."""
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.local import LocalLiveBackend
+
+    asked = []
+
+    async def chat(messages, tools):
+        asked.append(messages)
+        if len(asked) == 1:
+            return {"choices": [{"message": {"tool_calls": [{"id": "c1", "type": "function", "function": {
+                "name": "act", "arguments": json.dumps({"lines": ['click @"search field"']})}}]}}]}
+        return {"choices": [{"message": {"content": "Clicked the search field."}}], "usage": {"prompt_tokens": 9, "completion_tokens": 4}}
+
+    async def run():
+        cfg = Config(provider="custom:qwen4", decider="local", grounder="")
+        s, _ = local_session()
+        backend = LocalLiveBackend("custom:qwen4", cfg, chat=chat, stt=FakeSTT("click the search field"))
+        s.cfg.live_provider = "local"
+        import freefall.live as live
+
+        real = live.make_backend
+        live.make_backend = lambda *a, **k: backend
+        try:
+            await s.live_start()
+        finally:
+            live.make_backend = real
+        for chunk in (tone(0.8), silence(0.9)):
+            for i in range(0, len(chunk), 1920):
+                s.media(bytes([2]) + b"\0" * 12 + chunk[i : i + 1920])
+            await asyncio.sleep(0.03)
+        for _ in range(100):
+            if len(asked) >= 2 and s.live.backend.history[-1]["role"] == "assistant":
+                break
+            await asyncio.sleep(0.05)
+        trace, results = s.live.trace, list(backend.history)
+        await s.live_stop()
+        return trace, results
+
+    trace, history = asyncio.run(run())
+    tool = next(t for t in trace if t.get("tool") == "act")
+    assert tool["result"]["ok"] and tool["result"]["done"][0].startswith("click 1036 568"), tool
+    assert any(t.get("user") == "click the search field" for t in trace)
+    assert history[-1] == {"role": "assistant", "content": "Clicked the search field."}
+    assert asked[0][-1]["content"][0]["type"] == "image_url"  # the model sees the newest frame
+    assert asked[1][-2]["role"] == "tool" and json.loads(asked[1][-2]["content"])["ok"]
+
+
+def test_local_live_uses_the_planner_and_skips_noise():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.local import LocalLiveBackend
+
+    b = make_backend("local", Config(provider="custom:qwen4"))
+    assert isinstance(b, LocalLiveBackend) and b.name == "local:custom:qwen4" and b.url == "http://127.0.0.1:8080/v1"
+    assert make_backend("local:atomic:qwen4-vl", Config()).name == "local:atomic:qwen4-vl"
+
+    async def run():
+        heard = []
+        nb = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT("[BLANK_AUDIO]"), chat=lambda *a: heard.append(a))
+        await nb._heard(b"\0" * 4800)
+        return heard, nb.q.qsize()
+
+    assert asyncio.run(run()) == ([], 0)
+
+
+def test_draw_marks_elements_and_boxes_and_never_acts():
+    async def run():
+        s, _ = local_session()
+        sent = []
+
+        async def emit(kind, **d):
+            sent.append((kind, d))
+
+        await s.live_start()
+        s.emit = emit
+        out = await s.live.tool_draw([
+            {"shape": "circle", "target": "search field", "text": "Type here"},
+            {"shape": "arrow", "box": [100, 100, 200, 150]},
+            {"shape": "clear"},
+        ])
+        bad = await s.live.tool_draw([{"shape": "box", "target": "rocket launcher"}, {"shape": "box", "box": [5000, 5000, 6000, 6000]}])
+        kinds = [k for k, _ in sent]
+        ink = [d for k, d in sent if k == "ink.draw"]
+        await s.live_stop()
+        return out, bad, kinds, ink
+
+    out, bad, kinds, ink = asyncio.run(run())
+    assert out["ok"] and out["drawn"] == 3 and "Do not draw them again" in out["note"]
+    assert ink[0]["params"] == {"x": 906.5, "y": 558.0, "w": 259, "h": 20, "text": "Type here"}
+    assert ink[1]["params"] == {"x": 100, "y": 100, "w": 100, "h": 50} and ink[2]["shape"] == "clear"
+    assert not bad["ok"] and bad["drawn"] == 0
+    assert set(kinds) == {"ink.draw"}  # drawing never sends a command
+
+
+def test_local_live_grounds_on_the_local_model_even_with_a_cloud_grounder_configured(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "x")
+
+    async def run():
+        s, _ = local_session()
+        s.cfg.provider, s.cfg.live_provider, s.cfg.stt = "custom:qwen4", "local", "fake:hi"
+        s.cfg.grounder = "gemini-computer-use:gemini-3.5-flash-lite"
+        await s.live_start()
+        name = s.live.resolver.grounder.name
+        await s.live_stop()
+        return name
+
+    assert asyncio.run(run()) == "custom:qwen4"
+
+
+def test_local_live_does_not_redraw_marks_it_cannot_see():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.local import LocalLiveBackend
+
+    asked = []
+
+    async def chat(messages, tools):
+        asked.append(1)
+        return {"choices": [{"message": {"tool_calls": [{"id": f"c{len(asked)}", "function": {"name": "draw", "arguments": '{"marks": []}'}}]}}]}
+
+    async def run():
+        b = LocalLiveBackend("custom:qwen4", Config(), chat=chat, stt=FakeSTT("x"))
+        b._start_turn("circle the button")
+        kinds = []
+        async for ev in b.events():
+            kinds.append(ev.kind)
+            if ev.kind == "tool_call":
+                await b.send_tool_result(ev.call_id, ev.name, {"ok": True})
+            if ev.kind == "turn_complete":
+                return kinds
+
+    assert asyncio.run(asyncio.wait_for(run(), 5)).count("tool_call") == 1
+    assert len(asked) == 2

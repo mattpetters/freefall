@@ -70,7 +70,10 @@ final class AppState: ObservableObject {
     @Published var listening = false { didSet { overlay.model.micOpen = listening || live } }
     @Published var live = false { didSet { overlay.model.micOpen = listening || live } }
     @Published var liveDetail: String?
-    @Published var liveProvider: String { didSet { defaults.set(liveProvider, forKey: "liveProvider") } }
+    /// Live backend: a saved choice, else local Live when the model runs on your own server.
+    var liveProvider: String {
+        LiveProviders.forApp(defaults.string(forKey: "liveProvider"), localModel: BrainLaunch.provider(named: provider).isServer)
+    }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
     /// The first-run dry run: nil = not run, else what happened.
@@ -103,7 +106,6 @@ final class AppState: ObservableObject {
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         onboarded = d.bool(forKey: "onboarded")
-        liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         tasks = HistoryStore.load()
     }
@@ -119,7 +121,7 @@ final class AppState: ObservableObject {
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
+        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: liveProvider)
     }
 
     /// What to say when the app uses a brain it did not start.
@@ -258,7 +260,7 @@ final class AppState: ObservableObject {
             let queued = self.pendingText
             self.pendingText.removeAll()
             queued.forEach { self.session?.sendText($0) }
-            if self.live { s.startLive(provider: LiveProviders.forApp(self.liveProvider)) }  // a reconnect keeps Live on
+            if self.live { s.startLive(provider: self.liveProvider) }  // a reconnect keeps Live on
         }
         s.events.disconnected = { [weak self, weak s] why in
             // A session we closed on purpose (reconnect, demo) reports late; ignore it.
@@ -358,7 +360,7 @@ final class AppState: ObservableObject {
         }
         live = true
         liveDetail = "Starting"
-        if let session, status == .connected { session.startLive(provider: LiveProviders.forApp(liveProvider)) } else if status != .connecting { connect() }
+        if let session, status == .connected { session.startLive(provider: liveProvider) } else if status != .connecting { connect() }
         overlay.model.set(state: .listening)
     }
 
@@ -500,6 +502,8 @@ final class PermissionsModel: ObservableObject {
         microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
     static func open(_ pane: String) {
+        // Until an app asks, macOS does not list it under Accessibility at all.
+        if pane == "Privacy_Accessibility" { _ = AXPermission.check(prompt: true) }
         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
     }
 }

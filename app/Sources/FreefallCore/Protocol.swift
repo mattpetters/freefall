@@ -122,12 +122,14 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// the offline fake stay reachable from `freefall-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-4-live"
-    public static let appVendors: Set<String> = ["gemini-live", "gemini", "openai-realtime", "realtime", "openai"]
+    /// Local Live: the selected model, the brain's speech-to-text and voice (no key, nothing leaves the Mac).
+    public static let local = "local"
+    public static let appVendors: Set<String> = ["gemini-live", "gemini", "openai-realtime", "realtime", "openai", "local"]
 
-    /// `spec` when the app may use it, else the default.
-    public static func forApp(_ spec: String?) -> String {
+    /// `spec` when the app may use it; otherwise local Live with a local model, else the cloud default.
+    public static func forApp(_ spec: String?, localModel: Bool = false) -> String {
         guard let s = spec, let vendor = s.split(separator: ":").first.map(String.init),
-              appVendors.contains(vendor.lowercased()) else { return appDefault }
+              appVendors.contains(vendor.lowercased()) else { return localModel ? local : appDefault }
         return s
     }
 }
@@ -420,7 +422,7 @@ public struct ConfirmRequest: Codable, Equatable, Sendable {
 }
 
 public struct InkDraw: Codable, Equatable, Sendable {
-    public var shape: String  // circle | rect | arrow | line | text | clear
+    public var shape: String  // circle | box | arrow | underline | text | clear (others: a dashed box)
     public var params: JSONValue
     public var color: String?
     public var ttl_ms: Int?
