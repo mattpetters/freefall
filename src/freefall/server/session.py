@@ -315,7 +315,10 @@ class Session:
                     pass  # already told the client; the session goes on without Live
             case "live.stop":
                 await self.live_stop()
-            case "ax.result":
+            case "live.sound":
+                if self.live and getattr(self.live.backend, "cues_enabled", False):
+                    self.live.backend.sound_event(d)
+            case "ax.result" | "live.appResult" | "live.focusResult":
                 self.resolve(d["query_id"], d)
             case "ax.elements":
                 # Only from a client bound to one target app: its tables hold
@@ -478,6 +481,9 @@ class Session:
             why = live_start_error(exc)
             await self.emit("live.state", on=False, provider=spec, error=why)
             raise LiveStartError(why) from exc
+        if "sound.cues" in self.capabilities and getattr(backend, "speech_filter", None) is not None:
+            from ..config import is_loopback
+            backend.cues_enabled = is_loopback(backend.url)
         grounder = None
         grounder_spec = getattr(backend, "grounder", "") or cfg.grounder
         if grounder_spec:
@@ -554,6 +560,8 @@ class Session:
         self.audio.clear()
         if self.live is not None:
             self.live.cancel_tools()
+            if getattr(self.live.backend, "cues_enabled", False):
+                self.live.backend.stop_input()
         self.fresh_after = self.clock.now()
         for job in (self.transcription, self.job):
             if job and not job.done() and job != asyncio.current_task():

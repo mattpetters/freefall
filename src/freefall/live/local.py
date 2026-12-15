@@ -1,6 +1,7 @@
 """Live mode on local models: nothing leaves the Mac.
 
     mic PCM -> energy VAD -> speech-to-text (`stt`, e.g. Parakeet on an MLX server)
+            -> local addressee check when a loopback Clef server is configured
             -> the planner model (`provider`, e.g. Qwen4 on llama.cpp) with the newest frame
                and the Live tools as OpenAI-style function calls
             -> tool calls back to the LiveAgent; the final reply as a caption
@@ -13,14 +14,18 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
 from typing import Any, AsyncIterator, Sequence
 
 from ..audio.stt import make_stt
 from ..audio.vad import EnergyVAD
-from ..config import split_spec
+from ..config import is_loopback, split_spec
+from ..decide import get_decider
+from ..decide.base import addressed_to_agent
 from ..providers._http import post_json
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
+from . import cues
 from .base import LiveEvent, Usage, resample_pcm16
 
 RATE = 24_000
@@ -47,6 +52,11 @@ class LocalLiveBackend:
         self.chat = chat or self._chat
         self.stt = stt or make_stt(config.stt, config)
         # Local speech-to-text is cheap, but a 300 ms pause cuts sentences in half.
+        # Never send ambient transcripts to a remote decision service.
+        self.speech_filter = None
+        if (config.decider.split(":")[0] in {"jev", "typesafe"}
+                and is_loopback(config.base_url("typesafe") or "")):
+            self.speech_filter = get_decider(config.decider, config)
         self.vad = EnergyVAD(rate=RATE, hangover_ms=max(silence_ms or 0, 600))
         self.q: asyncio.Queue[LiveEvent] = asyncio.Queue()
         self.system = ""
@@ -57,6 +67,11 @@ class LocalLiveBackend:
         self.jobs: set[asyncio.Task] = set()
         self.pending: dict[str, asyncio.Future] = {}
         self.calls = 0
+        self.cues_enabled = False
+        self.cue: cues.SoundCue | None = None
+        self.cue_timer = None
+        self.generation = 0
+        self.hearing = asyncio.Lock()
 
     # ------------------------------------------------------------ LiveBackend
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
@@ -87,7 +102,7 @@ class LocalLiveBackend:
                 await self.q.put(LiveEvent("activity", active=True))
             elif ev.kind == "end":
                 await self.q.put(LiveEvent("activity", active=False))
-                self._spawn(self._heard(ev.pcm))
+                self._spawn(self._heard(ev.pcm, self.generation))
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
         self.frame = frame
@@ -109,6 +124,7 @@ class LocalLiveBackend:
                 return
 
     async def close(self) -> None:
+        self.disarm()
         for t in [*self.jobs, *([self.turn] if self.turn else [])]:
             t.cancel()
         await self.q.put(LiveEvent("closed"))
@@ -119,16 +135,103 @@ class LocalLiveBackend:
         self.jobs.add(t)
         t.add_done_callback(self.jobs.discard)
 
-    async def _heard(self, pcm: bytes) -> None:
+    async def _directed(self, text: str) -> bool:
+        if self.speech_filter is None:
+            return True
+        question = addressed_to_agent()
+        question.instructions = (
+            "Is this a direct computer assistant request, desktop instruction, question about the screen, "
+            "or media control such as pause, stop, or turn it up? Reject lyrics, conversation, narration, "
+            "sound effects, ads and requests to a video audience. Accept explicit instructions to set, "
+            "change or cancel a future action triggered by a sound."
+        )
         try:
-            text = (await self.stt.transcribe(pcm, RATE)).strip()
+            answer, = await asyncio.wait_for(self.speech_filter.decide([question], text=text), timeout=2)
+            accepted = answer.probability is not None and 0.7 <= answer.probability <= 1
+            print(f"Live speech accepted={accepted} p={answer.probability} ms={round(answer.latency_ms)}",
+                  file=sys.stderr, flush=True)
+            return accepted
         except Exception as exc:
-            await self._stt_failed(exc)
+            print(f"Live speech skipped: {type(exc).__name__}", file=sys.stderr, flush=True)
+            await self.q.put(LiveEvent("error", text="Local speech filter unavailable. Voice command skipped."))
+            return False
+
+    def disarm(self, notice=""):
+        if self.cue_timer:
+            self.cue_timer.cancel()
+            self.cue_timer = None
+        if self.cue:
+            self.cue = None
+            self.q.put_nowait(LiveEvent("watch_sound"))
+        if notice:
+            self.q.put_nowait(LiveEvent("notice", text=notice))
+
+    def stop_input(self):
+        self.generation += 1
+        self.disarm()
+        if self.turn:
+            self.turn.cancel()
+
+    def sound_event(self, data):
+        cue = self.cue
+        if not cue or data.get("token") != cue.token:
             return
-        if NOISE.match(text):
-            return
-        await self.q.put(LiveEvent("transcript_in", text=text, final=True))
-        self._start_turn(text)
+        label = data.get("label")
+        if label == "failed":
+            self.disarm("Sound recognition unavailable.")
+        elif label == "ready" and not cue.ready:
+            cue.ready = True
+            self.cue_timer.cancel()
+            self.cue_timer = asyncio.get_running_loop().call_later(60, self.disarm, "Sound cue expired.")
+            self.q.put_nowait(LiveEvent("notice", text=f"Listening for {cue.count} × {cue.sound.replace('_', ' ')} for 60s — {cue.action}"))
+        elif cue.hit(label, float(data.get("confidence", 0)), float(data.get("time", -1))):
+            self.disarm()
+            if self.hearing.locked() or (self.turn and not self.turn.done()):
+                self.q.put_nowait(LiveEvent("notice", text="Busy. Sound cue cleared."))
+                return
+            self.q.put_nowait(LiveEvent("transcript_in", text=cue.action, final=True,
+                                         args={"app": cue.app, "playback": cue.playback, "trigger": cue.sound}))
+
+    async def _heard(self, pcm: bytes, generation=None) -> None:
+        async with self.hearing:
+            if generation is None:
+                generation = self.generation
+            if generation != self.generation:
+                return
+            try:
+                text = (await self.stt.transcribe(pcm, RATE)).strip()
+            except Exception as exc:
+                await self._stt_failed(exc)
+                return
+            if NOISE.match(text) or not await self._directed(text) or generation != self.generation:
+                return
+            if not self.cues_enabled:
+                await self.q.put(LiveEvent("transcript_in", text=text, final=True))
+                self._start_turn(text)
+                return
+            try:
+                intent = await asyncio.wait_for(cues.route(self, text, self.cue), 10)
+                if generation != self.generation:
+                    return
+                kind = intent["kind"]
+                if kind == "ignore":
+                    return
+                if kind == "cancel":
+                    self.disarm("Sound cue cancelled.")
+                    return
+                if kind == "arm":
+                    cue = cues.SoundCue.parse(intent)
+                    self.disarm()
+                    self.cue = cue
+                    self.cue_timer = asyncio.get_running_loop().call_later(5, self.disarm, "Sound listener unavailable.")
+                    await self.q.put(LiveEvent("watch_sound", text=cue.token))
+                    return
+                if kind != "now":
+                    raise ValueError("unclear request")
+                await self.q.put(LiveEvent("transcript_in", text=text, final=True, args=intent))
+            except Exception as exc:
+                print(f"Live intent skipped: {type(exc).__name__}", file=sys.stderr, flush=True)
+                self.disarm("I couldn't verify that request. Please rephrase.")
 
     def _start_turn(self, text: str) -> None:
         if self.turn and not self.turn.done():
@@ -144,7 +247,7 @@ class LocalLiveBackend:
         if self.frame is not None:
             note = f"The current screen ({self.frame.width}x{self.frame.height})."
             if out[-1]["role"] == "tool":  # else the model reads this as the request being made again
-                note += " This is a screenshot after your tool calls, not a new request. If the request is done, reply now with one short sentence. Never repeat a call that worked."
+                note += " This is the latest available screen, not a new request. It may lag behind actions. If the request is done, reply now with one short sentence. Never repeat a call that worked."
             out.append({"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": self.frame.data_url()}},
                 {"type": "text", "text": note},
@@ -152,8 +255,11 @@ class LocalLiveBackend:
         return out
 
     async def _chat(self, messages: list[dict], tools: list[dict]) -> dict:
+        return await self._completion(messages, tools=tools)
+
+    async def _completion(self, messages: list[dict], **options) -> dict:
         headers = {"content-type": "application/json"} | ({"authorization": f"Bearer {self.key}"} if self.key and self.key != "local" else {})
-        payload = {"model": self.model, "messages": messages, "tools": tools, "max_tokens": 400, "temperature": 0.2} | self.extra
+        payload = {"model": self.model, "messages": messages, "max_tokens": 400, "temperature": 0.2} | self.extra | options
         return await post_json(f"{self.url}/chat/completions", headers=headers, payload=payload, base_url=self.url, timeout=60)
 
     async def _run_turn(self) -> None:

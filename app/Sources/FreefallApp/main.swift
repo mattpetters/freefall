@@ -21,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var labelObserver: Any?
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Build the key table on the main thread before any key command runs.
+        KeyboardLayout.shared.warm()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = StatusIcon.image(running: false)
         item.button?.target = self
@@ -52,6 +54,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationWillTerminate(_ n: Notification) {
         state.session?.close()
         state.brain.stop()  // only stops a brain this app started
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !popover.isShown && !windows.values.contains(where: { $0.isVisible }) { togglePopover() }
+        return true
     }
 
     @objc func togglePopover() {
@@ -179,6 +186,6 @@ if let i = argv.firstIndex(of: "--shot"), i + 1 < argv.count {
 } else {
     let delegate = AppDelegate()
     app.delegate = delegate
-    app.setActivationPolicy(.accessory)
+    app.setActivationPolicy(.regular)
     withExtendedLifetime(delegate) { app.run() }
 }

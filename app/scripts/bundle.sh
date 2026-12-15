@@ -28,6 +28,7 @@ make_app() {
   rm -rf "$app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$BIN/$exe" "$app/Contents/MacOS/$name"
+  if [ "$name" = Freefall ]; then cp Resources/Freefall.icns "$app/Contents/Resources/"; fi
   cp "$plist" "$app/Contents/Info.plist"
   printf 'APPL????' > "$app/Contents/PkgInfo"
   if [ -n "$SIGN_ID" ]; then

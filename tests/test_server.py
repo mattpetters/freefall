@@ -375,7 +375,9 @@ def test_malformed_media_does_not_end_session():
                 HEADER.pack(1, 1, 18) + b"bad",
             ):
                 await ws.send(bad)
-                await until(ws, "error", code="bad_event")
+                error = await until(ws, "error", code="bad_event")
+                if bad == frame(16):
+                    assert error["message"] == "Screen frames arrived out of order"
             await ws.send(frame(18))
             await send(ws, "input.text.append", text="continue")
             assert (await until(ws, "computer.commands"))["cmds"][0]["seq"] == 18

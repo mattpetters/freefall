@@ -24,8 +24,8 @@
 	<string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
-	<key>LSUIElement</key>
-	<true/>
+	<key>CFBundleIconFile</key>
+	<string>Freefall.icns</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>
@@ -33,7 +33,7 @@
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Freefall looks at your screen so it can see what you ask about and check its own work.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Freefall listens while you hold the talk key so you can ask for things with your voice.</string>
+	<string>Freefall listens for speech and requested sound cues while Live is on, or while you hold the talk key.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Freefall uses Apple Events to control apps on your Mac when you ask it to.</string>
 	<key>NSAccessibilityUsageDescription</key>

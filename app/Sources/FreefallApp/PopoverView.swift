@@ -124,6 +124,21 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 7) {
             liveToggle.padding(.bottom, 3)
             ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent)
+            if state.effectiveMode == .background {
+                Menu {
+                    Button("Desktop") { state.backgroundTarget = nil }
+                    Divider()
+                    ForEach(NSWorkspace.shared.runningApplications.filter {
+                        $0.activationPolicy == .regular && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+                            && $0.bundleIdentifier != nil
+                    }.sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }, id: \.processIdentifier) { app in
+                        Button(app.localizedName ?? app.bundleIdentifier ?? "") { state.backgroundTarget = app.bundleIdentifier }
+                    }
+                } label: {
+                    Text("Target: " + (state.backgroundTarget.map { Apps.find($0)?.localizedName ?? $0 } ?? "Desktop"))
+                }
+                .disabled(state.status == .connecting || state.current != nil || state.live || state.listening)
+            }
             Text(BrainLaunch.provider(named: state.provider).scripted
                  ? "The Demo model always runs as a dry run: it plans and clicks nothing."
                  : state.mode.note).font(T.callout).foregroundStyle(P.ink2)

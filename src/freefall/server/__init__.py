@@ -4,13 +4,14 @@ import asyncio
 import json
 import os
 import struct
+import sys
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed
 
 from .dispatch import DryRunOnly
-from .session import Session
+from .session import LiveStartError, Session
 
 
 def socket_path(port):
@@ -46,6 +47,9 @@ class Hub:
             async for msg in ws:
                 try:
                     await s.receive(msg)
+                except LiveStartError:
+                    # live.state already delivered the specific backend error.
+                    continue
                 except DryRunOnly as exc:
                     await s.emit("error", code="dry_run_only", message=str(exc))
                 except (
@@ -58,12 +62,20 @@ class Hub:
                     SyntaxError,
                     struct.error,
                     OSError,
-                ):
-                    await s.emit(
-                        "error",
-                        code="bad_event",
-                        message="Invalid event or busy session",
-                    )
+                ) as exc:
+                    # Never log raw frames, transcripts, command arguments or arbitrary exception text.
+                    reason = {
+                        "invalid frame kind or sequence": "Screen frames arrived out of order",
+                        "busy, stop the active task first": "Stop the current task before starting another",
+                        "missing audio or busy": "No audio or transcription still running",
+                        "invalid or oversized PCM16": "Audio recording too long or invalid",
+                        "invalid PCM16": "Invalid microphone audio",
+                        "empty task": "Task text was empty",
+                        "unknown event": "Unsupported client event",
+                        "unknown task": "Task is no longer available",
+                    }.get(str(exc), "Invalid media frame" if isinstance(msg, bytes) else "Invalid client event")
+                    print(f"Rejected {type(exc).__name__}: {reason}", file=sys.stderr, flush=True)
+                    await s.emit("error", code="bad_event", message=reason)
         except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
             await ws.close(1008, "invalid session.create or missing consent")
         except ConnectionClosed:

@@ -39,6 +39,13 @@ enum ConnectionStatus: Equatable { case off, connecting, connected, unreachable(
 final class AppState: ObservableObject {
     static let shared = AppState()
 
+    @Published var backgroundTarget: String? {
+        didSet {
+            guard oldValue != backgroundTarget else { return }
+            stop()
+            if session != nil { connect() }
+        }
+    }
     @Published var mode: InputMode {
         didSet {
             defaults.set(mode.rawValue, forKey: "mode")
@@ -93,6 +100,7 @@ final class AppState: ObservableObject {
 
     init() {
         let d = UserDefaults.standard
+        backgroundTarget = d.string(forKey: "backgroundTarget")
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
         brainURL = d.string(forKey: "brainURL") ?? Freefall.defaultBrainURL
         let saved = d.string(forKey: "provider") ?? "OpenAI"
@@ -249,6 +257,7 @@ final class AppState: ObservableObject {
         var cfg = SessionConfig()
         if let u = URL(string: brainURL) { cfg.brainURL = u }
         cfg.mode = effectiveMode
+        if cfg.mode == .background { cfg.targetApp = backgroundTarget }
         cfg.driveConsent = driveConsent
         cfg.capture.includeOwnWindows = letModelSeeFreefall
         overlay.setVisibleToCapture(letModelSeeFreefall)

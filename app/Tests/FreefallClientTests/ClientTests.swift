@@ -524,4 +524,35 @@ import Testing
         // character keys resolve through the live layout to some code that types them
         if let a = KeyboardLayout.shared.resolve("a") { #expect(a < 128) }
     }
+
+    @Test func keyboardLayoutBuildsCharacterKeysOffTheMainThread() async {
+        // Executor resolves keys on its own queue. Carbon's input-source calls
+        // assert the main thread and kill the app when called from there.
+        let layout = KeyboardLayout()
+        let code = await withCheckedContinuation { (cont: CheckedContinuation<UInt16?, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: layout.resolve("a"))
+            }
+        }
+        #expect(code != nil && code! < 128)
+    }
+}
+
+@Test func liveAppLaunchRespectsTarget() {
+    let dia = "company.thebrowser.dia"
+    #expect(LiveAppLauncher.allowed("Dia", bundle: dia, target: dia))
+    #expect(LiveAppLauncher.allowed("Dia", bundle: dia, target: "dia"))
+    #expect(LiveAppLauncher.allowed("Music", bundle: "com.apple.Music", target: nil))
+    #expect(!LiveAppLauncher.allowed("Music", bundle: "com.apple.Music", target: dia))
+    #expect(!LiveAppLauncher.allowed("/tmp/Dia", bundle: dia, target: nil))
+    #expect(!LiveAppLauncher.allowed("https://example.org", bundle: dia, target: nil))
+}
+
+@Test func browserNavigationRejectsChatAndPageTextFields() {
+    let dia = "company.thebrowser.dia"
+    #expect(InputFocus.addressField(bundle: dia, identifier: "commandBarTextField", label: ""))
+    #expect(InputFocus.addressField(bundle: dia, identifier: "navigationBarAssistantBarTextField", label: ""))
+    #expect(!InputFocus.addressField(bundle: dia, identifier: "message", label: "Address bar"))
+    #expect(!InputFocus.addressField(bundle: "com.openai.chat", identifier: "commandBarTextField", label: ""))
+    #expect(!InputFocus().permits(.type(text: "https://youtube.com"), executor: Executor(mode: .dryRun)))
 }

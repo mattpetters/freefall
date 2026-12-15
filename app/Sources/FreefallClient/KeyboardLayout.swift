@@ -5,20 +5,59 @@ import FreefallCore
 /// Maps characters to virtual key codes for the user's current keyboard
 /// layout. Virtual key codes are positions, not letters: on AZERTY, code 0 is
 /// "q", so `press cmd+a` must not send code 0 blindly (that would be cmd+q).
-public final class KeyboardLayout {
+///
+/// Carbon's input-source calls (`TISCopyCurrentKeyboardLayoutInputSource`,
+/// `TISGetInputSourceProperty`) must run on the main thread; macOS kills the
+/// app with a `dispatch_assert_queue` failure otherwise. The table is built
+/// on the main thread only, and `keyCode(for:)` just reads the cached copy, so
+/// background callers (the executor queue) are safe.
+public final class KeyboardLayout: @unchecked Sendable {
     public static let shared = KeyboardLayout()
 
     private var cache: [String: UInt16] = [:]
     private var layoutID = ""
+    private var built = false
     private let lock = NSLock()
+    private var observer: NSObjectProtocol?
+
+    init() {
+        if Thread.isMainThread { rebuild() }
+        observer = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            // The notification can arrive on any thread; TIS needs the main one.
+            DispatchQueue.main.async { self?.rebuild() }
+        }
+    }
+
+    deinit {
+        if let observer { DistributedNotificationCenter.default().removeObserver(observer) }
+    }
+
+    /// Build the table now. Call from the main thread at launch.
+    public func warm() {
+        if Thread.isMainThread { rebuild() } else { warmOnMain() }
+    }
 
     /// Key code that types `char` (lowercase, no modifiers) on the current
     /// layout, or nil when no single key does.
     public func keyCode(for char: String) -> UInt16? {
+        let key = char.lowercased()
         lock.lock()
-        defer { lock.unlock() }
-        refreshIfNeeded()
-        return cache[char.lowercased()]
+        var code = cache[key]
+        let needBuild = !built
+        lock.unlock()
+        if needBuild {
+            // First lookup happened before the table existed: build it on the
+            // main thread, then read again. The lock is not held across the hop.
+            warmOnMain()
+            lock.lock()
+            code = cache[key]
+            lock.unlock()
+        }
+        return code
     }
 
     /// Resolve a grammar key name: character keys go through the layout,
@@ -28,17 +67,29 @@ public final class KeyboardLayout {
         return Keys.codes[key]
     }
 
-    private func refreshIfNeeded() {
-        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else {
-            cache.removeAll()
-            return
+    private func warmOnMain() {
+        if Thread.isMainThread {
+            rebuild()
+        } else {
+            DispatchQueue.main.sync { self.rebuild() }
         }
-        let id = (TISGetInputSourceProperty(source, kTISPropertyInputSourceID)).map {
-            Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String
-        } ?? ""
-        if id == layoutID, !cache.isEmpty { return }
+    }
+
+    /// Main thread only.
+    private func rebuild() {
+        var id = ""
+        var table: [String: UInt16] = [:]
+        if let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() {
+            id = (TISGetInputSourceProperty(source, kTISPropertyInputSourceID)).map {
+                Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String
+            } ?? ""
+            table = Self.table(for: source)
+        }
+        lock.lock()
         layoutID = id
-        cache = Self.table(for: source)
+        cache = table
+        built = true
+        lock.unlock()
     }
 
     static func table(for source: TISInputSource) -> [String: UInt16] {
@@ -64,8 +115,15 @@ public final class KeyboardLayout {
 
     public var currentLayoutID: String {
         lock.lock()
-        defer { lock.unlock() }
-        refreshIfNeeded()
-        return layoutID
+        var id = layoutID
+        let needBuild = !built
+        lock.unlock()
+        if needBuild {
+            warmOnMain()
+            lock.lock()
+            id = layoutID
+            lock.unlock()
+        }
+        return id
     }
 }
