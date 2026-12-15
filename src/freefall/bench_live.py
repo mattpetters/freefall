@@ -106,6 +106,17 @@ def voiced_span(pcm: bytes, rate: int, threshold_db: float = -40.0) -> tuple[flo
 
 
 # ------------------------------------------------------------- accounting
+class ScreenLocked(RuntimeError):
+    """Nothing can be captured or read over Accessibility: stop the whole bench."""
+
+
+def require_unlocked() -> None:
+    import Quartz
+
+    if (Quartz.CGSessionCopyCurrentDictionary() or {}).get("CGSSessionScreenIsLocked"):
+        raise ScreenLocked("the screen is locked: unlock this Mac and run again")
+
+
 class GuardTripped(RuntimeError):
     """A frame showed content outside FixtureApp: stop the whole bench."""
 
@@ -198,11 +209,13 @@ class Bench:
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def fixture_up(self) -> None:
+        require_unlocked()
         subprocess.run(["pkill", "-x", "FixtureApp"], check=False)
         await asyncio.sleep(0.5)
         subprocess.run(["open", "-g", "-n", str(self.fixture)], check=True)
         for _ in range(40):
             await asyncio.sleep(0.25)
+            require_unlocked()
             if (await self.read_label("opened-label")) == "Nothing opened":
                 return
         raise RuntimeError("FixtureApp did not come up (Accessibility permission for this terminal?)")
@@ -484,6 +497,8 @@ async def bench_live(args, cfg: Config) -> int:
                                             planner=args.planner, timeout_s=args.timeout)
                 except Exception as exc:
                     r = RunResult(mode, i, notes=[f"{type(exc).__name__}: {exc}"[:300]])
+                    if isinstance(exc, ScreenLocked):
+                        tripped = str(exc)
                 results.append(r)
                 with (out_dir / "results.jsonl").open("a") as fh:  # kept even if a later run crashes
                     fh.write(json.dumps(asdict(r)) + "\n")
@@ -498,6 +513,8 @@ async def bench_live(args, cfg: Config) -> int:
                     tripped = f"{mode} run {i}: {r.guard_tripped}"
                     print(f"FRAME GUARD TRIPPED ({tripped}); stopping the whole bench")
                     break
+                if tripped:
+                    break
                 await asyncio.sleep(args.pause)
     finally:
         subprocess.run(["pkill", "-x", "FixtureApp"], check=False)
@@ -510,6 +527,9 @@ async def bench_live(args, cfg: Config) -> int:
     if args.json:
         shutil.copy(out, args.json)
     if tripped:
-        print(f"\nFRAME GUARD TRIPPED: {tripped}. The bench stopped; nothing after that frame reached a model.")
+        if any(r.guard_tripped for r in results):
+            print(f"\nFRAME GUARD TRIPPED: {tripped}. The bench stopped; nothing after that frame reached a model.")
+        else:
+            print(f"\nSTOPPED: {tripped}")
         return 3
     return 0 if all(r.ok for r in results) else 1
