@@ -50,6 +50,12 @@ enum LiveAppLauncher {
                 }
             }
         }
+        // Launch Services also knows apps installed outside the standard folders.
+        if candidates.isEmpty, !name.contains("/"), !name.contains(":"),
+           let path = NSWorkspace.shared.fullPath(forApplication: name) {
+            let url = URL(fileURLWithPath: path)
+            if nameKey(url.lastPathComponent) == key { return match(url) }
+        }
         guard candidates.count == 1, let url = candidates.first else { return nil }
         return match(url)
     }

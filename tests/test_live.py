@@ -519,15 +519,15 @@ def test_local_dia_playback_owns_focus_for_one_turn():
 
         s.request = request
         s.emit = emit
-        playback = LiveEvent("transcript_in", text="Play Raspberry Beret by Prince on YouTube", final=True)
-        s.target_app = "company.thebrowser.dia"
+        playback = LiveEvent("transcript_in", text="Play Raspberry Beret in Dia", final=True,
+                             args={"playback": True})
+        s.mode, s.target_app = "drive", None
+        backend.cues_enabled = True
+        turns = []
+        backend._start_turn = turns.append
         await agent._on_event(playback)
-        s.mode, s.target_app = "background", "Other"
-        await agent._on_event(playback)
-        s.target_app = "Dia"
-        await agent._on_event(LiveEvent("transcript_in", text="Search YouTube for Prince", final=True))
-        assert not events
-        await agent._on_event(playback)
+        assert not events and turns == [playback.text]
+        assert (await agent.tool_open_app("Dia"))["ok"]
         assert events == ["live.openApp"]
         assert (await agent.tool_act(["press cmd+tab"]))["done"] == []
         await agent._on_event(LiveEvent("turn_complete"))
@@ -955,6 +955,124 @@ def test_offline_router_names_failed_service_and_never_replays_command(monkeypat
         assert len(calls) == 1 and b.q.empty() and b.turn is None
         await b._heard(bytes(96000))
         assert b.q.get_nowait().kind == "transcript_in" and b.q.empty()
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_visual_loop_observes_before_opening_and_recovers_without_blind_typing():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.agent import LiveAgent
+    from freefall.live.base import LiveEvent
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        s, _ = local_session()
+        s.mode = "drive"
+        s.capabilities.update({"live.focus", "live.bindFrame"})
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""))
+        b.cues_enabled = True
+        a = LiveAgent(s, b, None, None)
+        dispatched, turns, requests = [], [], []
+        b._start_turn = turns.append
+
+        async def request(key, kind, timeout, **kwargs):
+            requests.append(kind)
+            if kind == "live.bindFrame":
+                assert int(kwargs["seq"]) == b.planned_frame.seq
+                return {"status": "ready"}
+            assert kind == "live.prepareInput"
+            return {"status": "no_focused_control"}
+
+        async def dispatch(lines):
+            dispatched.extend(lines)
+            return [lines[0] + " (ok)"]
+
+        async def fresh(predicate, timeout):
+            f = s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now() + 0.5))
+            assert predicate(f)
+            return f
+
+        s.request, s.live_act = request, dispatch
+        await a._on_event(LiveEvent("transcript_in", text="Show my project", final=True,
+                                    args={"app": "Some old hint"}))
+        assert not requests and turns == ["Show my project"] and b.frame is s.ring.newest()
+        s.ring.wait_for = fresh
+        b.planned_frame = b.frame
+        blocked = await a.tool_act(['type "query"', "press enter"])
+        assert blocked["replan"] and not dispatched and b.frame.seq > b.planned_frame.seq
+        b.planned_frame = b.frame
+        result = await a.tool_act(["press cmd+f", 'type "query"', "press enter"])
+        assert result["ok"] and dispatched == ["press cmd+f"]
+        assert b.frame.seq > b.planned_frame.seq
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_visual_loop_rejects_premature_completion_and_skips_batched_actions():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        executed, prompts = [], []
+        action = {"id": "first", "function": {"name": "act", "arguments": "{}"}}
+        replies = iter([{"tool_calls": [action, dict(action, id="obsolete")]},
+                        {"content": "Finished"}, {"tool_calls": [dict(action, id="next")]},
+                        {"content": "Verified"}])
+
+        async def chat(messages, tools):
+            prompts.append(messages)
+            return {"choices": [{"message": next(replies)}]}
+
+        async def call(c):
+            executed.append(c["function"]["name"])
+            if executed[-1] == "check":
+                return {"ok": True, "probability": 0.1 if len(executed) == 2 else 0.96}
+            return {"ok": True}
+
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""), chat=chat)
+        b.visual_loop = True
+        b.history.append({"role": "user", "content": "Show the newest issues"})
+        b._call = call
+        await b._run_turn()
+        assert executed == ["act", "check", "act", "check"]
+        assert "unverified" in str(prompts[2])
+        events = [b.q.get_nowait() for _ in range(b.q.qsize())]
+        assert [e.text for e in events if e.kind == "transcript_out"] == ["Verified"]
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_visual_loop_abandons_action_if_screen_changed_during_inference():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.agent import LiveAgent
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        s, _ = local_session()
+        s.mode = "drive"
+        s.capabilities.add("live.bindFrame")
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""))
+        a = LiveAgent(s, b, None, None)
+        b.planned_frame = s.ring.newest()
+        changed = BytesIO()
+        Image.new("RGB", (100, 100), "black").save(changed, "JPEG")
+        s.ring.push(Frame(changed.getvalue(), 100, 100, s.clock.now()))
+
+        async def refresh(predicate, timeout):
+            return s.ring.push(Frame(changed.getvalue(), 100, 100, s.clock.now() + 0.5))
+
+        async def forbidden(*args, **kwargs):
+            raise AssertionError("stale action reached the executor")
+
+        s.ring.wait_for = refresh
+        s.request = s.live_act = forbidden
+        for _ in range(2):
+            result = await a.tool_act(["press return"])
+            assert result["replan"] and result["error"] == "screen_changed"
+        assert (await a.tool_act(["press return"]))["terminal"]
         await b.close()
 
     asyncio.run(run())

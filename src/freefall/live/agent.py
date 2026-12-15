@@ -175,6 +175,7 @@ class LiveAgent:
         self.backend = backend
         if hasattr(backend, "latest_frame"):
             backend.latest_frame = session.ring.newest
+            backend.visual_loop = session.mode in ("drive", "background") and "live.bindFrame" in session.capabilities
         self.resolver = resolver
         self.decider = decider
         self.crop_below = crop_below
@@ -188,6 +189,8 @@ class LiveAgent:
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
+        self.ref_id = 0
+        self.recoveries = 0
         self.tasks: set[asyncio.Task] = set()
         self.loops: list[asyncio.Task] = []
         self.audio_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=500)
@@ -206,10 +209,6 @@ class LiveAgent:
         return self.backend.name.startswith("local:") and self.s.mode in ("background", "drive")
 
     # ---------------------------------------------------------------- lifecycle
-    def _dia_target(self) -> bool:
-        return (self.backend.name.startswith("local:") and self.s.mode == "background"
-                and (self.s.target_app or "").lower() in {"dia", "company.thebrowser.dia"})
-
     async def start(self) -> None:
         prompt = LIVE_PROMPT
         if self.s.target_app and self.s.mode == "background":
@@ -220,25 +219,18 @@ class LiveAgent:
                 "Use press cmd+l for the address bar. Verify focus before typing. "
                 "A successful command only confirms dispatch. Verify the requested result visually."
             )
-        if self._dia_target() or (self.in_local_desktop and not self.s.target_app):
-            prompt += (
-                "\nFor YouTube playback requests, Dia will come forward automatically and focus "
-                "will return when you finish. First use act with press cmd+t, wait 500, "
-                'type "https://www.youtube.com/results?search_query=artist+song+official+video", '
-                "press enter, wait 2000. Replace artist and song with the requested names. "
-                "End that tool call and inspect the visible YouTube results list. Compare titles and channels. "
-                "Choose the requested artist's official music video over mixes, playlists, shorts, ads, covers "
-                "and audio-only uploads. Click its visible title with click @\"exact title from the list\". "
-                "Never guess a watch URL. Wait for playback, verify with check, then immediately finish. "
-                "Do not switch apps, draw marks or close the tab."
-            )
         tools = TOOLS
         if self.in_local_desktop:
-            prompt += ("\nCheck the current screen before acting. Use the foreground app if already opened. "
-                       "Never type URLs into a chat or document. Use cmd+l to focus the browser address bar. "
-                       "After entering a search or navigating, inspect the result before further action. "
-                       "If verification fails, stop and report the failure. Use open_app for requested application launches or Dock icons. "
-                       "Pass the exact application name. Never use Spotlight or keyboard shortcuts to launch user apps.")
+            prompt += (
+                "\nFirst inspect the current screen against the user's goal. Decide the next visible change "
+                "needed, then choose one tool and a visible target to produce it. Use an existing view when "
+                "possible. Use open_app only if a different application is needed. For web tasks prefer Dia "
+                "unless the user specifies otherwise. Never assume activation, focus or completion. "
+                "Inspect the next frame after each action. If a field isn't focused, locate and focus it "
+                "before typing. Never type a navigation URL in a chat or document. "
+                "For playback use a new tab, compare the visible results, select the requested video and "
+                "verify playback. Focus returns automatically. Do not repeat a completed operation."
+            )
             tools = [*TOOLS, ToolSpec("open_app", "Open the named Mac application using its Dock icon or installed app.",
                 {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]})]
         await self.backend.connect(prompt, tools)
@@ -360,25 +352,27 @@ class LiveAgent:
             if routed and ev.final:
                 self.input_error = None
                 self.pending_text = None
-                app = ev.args.get("app", "")
+                self.recoveries = 0
+                self.last_act_t = None
+                self.refs.clear()
+                self.expected_app = ""
                 self.restore_after_turn = ev.args.get("playback") is True
-                if not app and (self.restore_after_turn or re.search(r"\b(?:youtube|https?://|www\.)", ev.text, re.I)):
-                    app = "Dia"
-                if app and self.in_local_desktop:
-                    result = await self._open_app(app, restore=self.restore_after_turn)
-                    self.input_error = result.get("error")
-                if self.input_error:
-                    await s.emit("live.transcript", role="agent", text=f"Couldn't verify {app}: {self.input_error}", final=True)
-                    await s.emit("live.restoreFocus")
-                    self.restore_after_turn = False
-                    return
+                if self.in_local_desktop:
+                    after = self.s.clock.now() - 1.2
+                    frame = await self.s.ring.wait_for(lambda f: f.t > after, timeout=2)
+                    if frame is None and "live.refreshCapture" in s.capabilities:
+                        key = "capture_" + uuid.uuid4().hex
+                        reply = await s.request(key, "live.refreshCapture", 1, query_id=key)
+                        if (reply or {}).get("status") == "restarting":
+                            since = s.clock.now()
+                            frame = await s.ring.wait_for(lambda f: f.t > since, timeout=3)
+                    if frame is None:
+                        await s.emit("live.transcript", role="agent", text="No current screen available.", final=True)
+                        self.restore_after_turn = False
+                        return
+                    await self.backend.send_frame(self.s.ring.newest())
                 if not self.closed:
                     self.backend._start_turn(ev.text)
-            elif (ev.final and self._dia_target() and re.search(r"\byou\s*tube\b", self.user_text, re.I)
-                    and re.search(r"\b(play|put on)\b", self.user_text, re.I)):
-                self.restore_after_turn = True
-                result = await self._open_app("Dia", restore=True)
-                self.input_error = result.get("error")
             if ev.final and self.in_local_desktop:
                 print(f"Live transcript received chars={len(self.user_text)} playback={self.restore_after_turn}", file=sys.stderr, flush=True)
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
@@ -400,7 +394,8 @@ class LiveAgent:
         elif ev.kind == "turn_complete":
             self.input_error = None
             self.pending_text = None
-            if self.restore_after_turn or self.expected_app:
+            if self.restore_after_turn or self.expected_app or (self.last_act_t and getattr(self.backend, "visual_loop", False)):
+                self.last_act_t = None
                 await s.emit("live.restoreFocus")
                 self.expected_app = ""
                 self.restore_after_turn = False
@@ -443,7 +438,8 @@ class LiveAgent:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
 
     def _ref(self, found: Found) -> str:
-        key = f"t{len(self.refs) + 1}"
+        self.ref_id += 1
+        key = f"t{self.ref_id}"
         self.refs[key] = found
         return key
 
@@ -517,16 +513,40 @@ class LiveAgent:
 
     async def tool_open_app(self, name: str) -> dict:
         name = name.strip()
-        if self.expected_app and self.expected_app.casefold() == name.casefold():
-            return {"ok": True, "via": "already_front"}
-        if not self.in_local_desktop or not name or not re.search(
-            rf"(?<!\w){re.escape(name)}(?!\w)", self.user_text, re.I
-        ) or not re.search(r"\b(open|launch|click|activate|switch to|bring up)\b", self.user_text, re.I):
-            return {"ok": False, "error": "Name the application in a spoken open request."}
+        if not self.in_local_desktop or not name or self.s.target_app:
+            return {"ok": False, "error": "Application switching is unavailable in this mode."}
+        if not re.search(rf"(?<!\w){re.escape(name)}(?!\w)", self.user_text, re.I):
+            # A page cannot authorize app launches. Check implied switches
+            # against the spoken request alone, without any screen content.
+            q = Question(name="switch", kind="predicate", instructions=(
+                f"Is opening the Mac application {name!r} clearly needed for the user's request? "
+                "Dia is the preferred web browser. Reject unrelated launches."))
+            answer, = await asyncio.wait_for(self.decider.decide([q], text=self.user_text), 4)
+            if answer.probability is None or not 0.75 <= answer.probability <= 1:
+                return {"ok": False, "error": "App switch not supported by the user request"}
         async with self.act_lock:
-            result = await self._open_app(name, restore=False)
-            self.input_error = result.get("error")
+            self.refs.clear()
+            self.pending_text = None
+            self.expected_app = ""
+            result = await self._open_app(name, restore=self.restore_after_turn)
+            if not result["ok"]:
+                return await self._observe_again(result["error"])
             return result
+
+    async def _observe_again(self, reason: str) -> dict:
+        self.refs.clear()
+        self.pending_text = None
+        if self.recoveries < 2:
+            self.recoveries += 1
+            after = self.s.clock.now()
+            frame = await self.s.ring.wait_for(lambda f: f.t > after, timeout=2)
+            if frame is not None:
+                await self.backend.send_frame(frame)
+                print(f"Live replan reason={reason} frame={frame.seq}", file=sys.stderr, flush=True)
+                return {"ok": False, "replan": True, "error": reason,
+                        "note": "Inspect the new screen and choose a different next step. Do not repeat earlier actions."}
+        self.input_error = reason
+        return {"ok": False, "terminal": True, "error": reason}
 
     async def tool_find(self, target: str = "") -> dict:
         f = await self.resolver.find(target, wait_s=0.6)
@@ -612,12 +632,33 @@ class LiveAgent:
             if self.input_error:
                 return {"ok": False, "error": self.input_error, "terminal": True}
             if self.restore_after_turn and not await self.s.ring.wait_first(8):
-                return {"ok": False, "error": "Dia has no visible window"}
-            for line in lines[:12]:
+                return {"ok": False, "error": "No visible window"}
+            visual = self.in_local_desktop and getattr(self.backend, "visual_loop", False)
+            if visual:
+                planned = self.backend.planned_frame
+                current = self.s.ring.newest()
+                if planned is None or current is None or self.s.clock.now() - current.t > 2:
+                    return await self._observe_again("screen_stale")
+                if planned.seq != current.seq and planned.jpeg != current.jpeg:
+                    with Image.open(BytesIO(planned.jpeg)) as before, Image.open(BytesIO(current.jpeg)) as now:
+                        delta = ImageChops.difference(before.convert("L").resize((160, 100)),
+                                                      now.convert("L").resize((160, 100)))
+                        if before.size != now.size or sum(delta.histogram()[25:]) > 0.15 * 16000:
+                            return await self._observe_again("screen_changed")
+            if visual and self.s.mode == "drive":
+                key = "bind_" + uuid.uuid4().hex
+                reply = await self.s.request(key, "live.bindFrame", 1, query_id=key,
+                                             seq=str(planned.seq))
+                if (reply or {}).get("status") != "ready":
+                    return await self._observe_again("foreground_changed")
+                self.expected_app = self.s.state.get("frontmost_app") or ""
+            for line in lines[:1 if visual else 12]:
                 if self.restore_after_turn and re.fullmatch(r"press\s+(cmd|command)\+tab", line.strip(), re.I):
                     return {"ok": True, "done": done, "note": "Focus returns automatically. Finish now."}
                 resolved, err = await self._resolve_line(line.strip())
                 if err:
+                    if visual:
+                        return await self._observe_again("target_not_resolved")
                     return {"ok": False, "done": done, "error": err}
                 if self.s.mode in ("background", "drive") and "live.focus" in self.s.capabilities:
                     cmd = parse_line(resolved)
@@ -629,6 +670,11 @@ class LiveAgent:
                         err = await self._verify_input(self.pending_text, submit=True)
                         self.pending_text = None
                     if err:
+                        if visual and err in {"no_focused_control", "control_not_editable", "address_bar_required",
+                                              "foreground_changed", "focus_owner_changed", "no_foreground_window"}:
+                            return await self._observe_again(err)
+                        if visual and err == "Could not verify the intended field visually" and cmd.verb == "type":
+                            return await self._observe_again(err)
                         self.input_error = err
                         print(f"Live blocked input: {err}", file=sys.stderr, flush=True)
                         return {"ok": False, "done": done, "error": err, "terminal": True}
@@ -636,6 +682,8 @@ class LiveAgent:
                 status = out[-1] if out else "no result"
                 done.append(status)
                 self.last_act_t = self.s.clock.now()
+                if visual:
+                    self.refs.clear()
                 if not out or status.startswith(("busy:", "denied:")) or not status.endswith(
                     (" (ok)", " (ok, simulated)", " (ok, simulated, would ask user)")
                 ):
@@ -645,14 +693,19 @@ class LiveAgent:
                 after = self.last_act_t + 0.15
                 fresh = await self.s.ring.wait_for(lambda f: f.t > after, timeout=1.2)
                 if fresh is None:
+                    if visual:
+                        return await self._observe_again("No fresh screen after action")
                     return {"ok": True, "done": done, "warning": "No fresh screen yet. Check before continuing."}
                 await self.backend.send_frame(self.s.ring.newest())
+        if visual and len(lines) > 1:
+            return {"ok": True, "done": done, "note": "Only the first action ran. Inspect the new frame before continuing."}
         return {"ok": True, "done": done}
 
     async def tool_check(self, question: str = "") -> dict:
         if self.last_act_t is not None:
             # look at a frame taken after the last action
-            await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=1.2)
+            if not await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=1.2):
+                return {"ok": False, "error": "no post-action frame"}
         frame = self.s.ring.newest()
         if frame is None:
             return {"ok": False, "error": "no screen frame"}

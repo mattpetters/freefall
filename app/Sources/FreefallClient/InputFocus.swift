@@ -25,10 +25,13 @@ final class InputFocus {
     func prepare(appName: String, text: String, navigation: Bool) -> String {
         field = nil
         expected = nil
-        guard let app = Apps.frontmost, app.processIdentifier != getpid(),
-              appName.isEmpty || Apps.find(appName)?.processIdentifier == app.processIdentifier,
-              let node = AXNode.application(pid: app.processIdentifier).focused,
-              node.pid == app.processIdentifier, node.isText, !node.isSecure else { return "wrong_app_or_field" }
+        guard let app = Apps.frontmost, app.processIdentifier != getpid() else { return "no_foreground_window" }
+        guard appName.isEmpty || Apps.find(appName)?.processIdentifier == app.processIdentifier
+        else { return "foreground_changed" }
+        guard let node = AXNode.application(pid: app.processIdentifier).focused else { return "no_focused_control" }
+        guard node.pid == app.processIdentifier else { return "focus_owner_changed" }
+        guard !node.isSecure else { return "protected_field" }
+        guard node.isText, node.enabled else { return "control_not_editable" }
         if navigation && !Self.addressField(bundle: app.bundleIdentifier ?? "", identifier: node.identifier, label: node.label) {
             return "address_bar_required"
         }

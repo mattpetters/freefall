@@ -331,7 +331,11 @@ public final class ClientSession {
         send(EventType.mediaFrameMeta, f.meta)
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
         frames[f.seq] = f.mapping
-        if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
+        if config.mode == .drive { frameOwners[f.seq] = Apps.frontmost }
+        if frames.count > 64, let oldest = frames.keys.min() {
+            frames[oldest] = nil
+            frameOwners[oldest] = nil
+        }
         latest = f.mapping
         events.frame(f)
         refreshElements(seq: f.seq, mapping: f.mapping)
@@ -421,6 +425,7 @@ public final class ClientSession {
     }
 
     private let inputFocus = InputFocus()
+    private var frameOwners: [UInt32: NSRunningApplication] = [:]
     private var expectedApp: NSRunningApplication?
     private var returnApp: NSRunningApplication?
     private var liveBrowser: NSRunningApplication?
@@ -565,14 +570,24 @@ public final class ClientSession {
         case "live.refreshCapture":
             guard let data = try? env.payload([String: String].self), let key = data["query_id"] else { return }
             guard config.captureEnabled, connection.isOpen, !stopped,
-                  live?.provider?.hasPrefix("local:") == true, let app = expectedApp,
-                  !app.isTerminated, Apps.frontmost == app else {
+                  live?.provider?.hasPrefix("local:") == true,
+                  expectedApp == nil || (expectedApp?.isTerminated == false && Apps.frontmost == expectedApp) else {
                 send("live.focusResult", ["query_id": key, "status": "capture target unavailable"])
                 return
             }
             capturer?.stop()
             startCapture(retries: 0)
             send("live.focusResult", ["query_id": key, "status": "restarting"])
+        case "live.bindFrame":
+            guard let data = try? env.payload([String: String].self), let key = data["query_id"] else { return }
+            guard !stopped, live != nil, config.mode == .drive,
+                  let seq = UInt32(data["seq"] ?? ""), let owner = frameOwners[seq],
+                  !owner.isTerminated, owner == Apps.frontmost else {
+                send("live.focusResult", ["query_id": key, "status": "foreground_changed"])
+                return
+            }
+            expectedApp = owner
+            send("live.focusResult", ["query_id": key, "status": "ready"])
         case "live.verifyWindow":
             if let data = try? env.payload([String: String].self), let key = data["query_id"] {
                 verifyLiveWindow(key, submit: data["submit"] == "yes")

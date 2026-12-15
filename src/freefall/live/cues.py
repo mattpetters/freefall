@@ -17,11 +17,8 @@ Use recent context only to resolve a current request, never to turn background s
 arm: the user explicitly wants a future nonverbal sound to trigger one specific action.
 Resolve references from recent user requests or the pending cue. Include the complete requested
 action as a standalone imperative without its condition. Preserve song titles, artists and apps.
-Do not invent additional instructions. For now and arm include app if a Mac application needs to
-be opened or brought forward. Use the actual application name, not the website. For web searches,
-new tabs, web links and YouTube use Dia unless another browser is specified. For song requests
-use YouTube unless another service is specified. Set playback=true only to play a song or video.
-For a command within the current app set app to an empty string. Always set app for browser tasks. Do not infer unrelated tasks from prior messages.
+Preserve the user's goal. Do not select an application or plan navigation.
+Set playback=true only to play a song or video. Do not infer unrelated tasks from prior messages.
 cancel: revoke the pending sound cue. clarify: incomplete, ambiguous or unsupported trigger.
 A conditional action must never be classified now. Do not execute anything. For arm only, provide
 the matching sound classifier label, number of occurrences (1-3) and short imperative action.
@@ -32,9 +29,8 @@ SCHEMA = {"type": "object", "properties": {
     "sound": {"type": "string", "enum": ["none", *SOUNDS]},
     "count": {"type": "integer", "minimum": 1, "maximum": 3},
     "action": {"type": "string"},
-    "app": {"type": "string"},
     "playback": {"type": "boolean"},
-}, "required": ["kind", "app", "playback", "sound", "count"], "additionalProperties": False}
+}, "required": ["kind", "playback", "sound", "count"], "additionalProperties": False}
 
 
 @dataclass
