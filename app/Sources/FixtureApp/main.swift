@@ -82,7 +82,10 @@ struct FixtureView: View {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = FixtureModel()
+    let scenario: ScenarioModel?
     var window: NSWindow?
+
+    init(scenario: ScenarioModel?) { self.scenario = scenario }
 
     func installMenu() {
         let main = NSMenu()
@@ -109,7 +112,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
             styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         w.title = "FixtureApp"
-        w.contentView = NSHostingView(rootView: FixtureView(model: model))
+        if let scenario {
+            w.contentView = NSHostingView(rootView: ScenarioView(model: scenario))
+            w.level = .floating  // a covered window gets no display refreshes
+        } else {
+            w.contentView = NSHostingView(rootView: FixtureView(model: model))
+        }
         w.isReleasedWhenClosed = false
         if let screen = NSScreen.main {
             // bottom-right corner of the main screen, away from where people work
@@ -122,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         w.orderFront(nil)
         window = w
+        if let scenario, let view = w.contentView { scenario.start(in: view) }
         FileHandle.standardError.write(Data("FixtureApp: window at \(w.frame) visible=\(w.isVisible)\n".utf8))
         if ProcessInfo.processInfo.environment["FIXTURE_ACTIVATE"] == "1" {
             NSApp.activate(ignoringOtherApps: true)
@@ -151,8 +160,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func log(_ s: String) { FileHandle.standardError.write(Data("FixtureApp: \(s)\n".utf8)) }
 }
 
+let options = UserDefaults.standard  // includes the launch arguments -scenario FILE -events FILE
+var scenario: ScenarioModel?
+if let path = options.string(forKey: "scenario"), let events = options.string(forKey: "events") {
+    do {
+        scenario = try ScenarioModel(path: path, eventsPath: events)
+    } catch {
+        FileHandle.standardError.write(Data("FixtureApp: cannot load scenario: \(error)\n".utf8))
+        exit(2)
+    }
+}
 let app = NSApplication.shared
-let delegate = AppDelegate()
+let delegate = AppDelegate(scenario: scenario)
 app.delegate = delegate
 app.setActivationPolicy(.regular)
 app.run()
