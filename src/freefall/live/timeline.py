@@ -17,7 +17,6 @@ finds nothing except inside an unchanged span.
 from __future__ import annotations
 
 import threading
-import warnings
 from bisect import insort
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -97,7 +96,7 @@ class Timeline:
         self.thumb_edge = thumb_edge
         self.dropped: Counter[LossReason] = Counter()  # for telemetry: counts only
         self._lock = threading.Lock()
-        self._cleared_us = -1  # nothing captured up to here may come back
+        self._cleared_us: int | None = None  # nothing captured up to here may come back
         self._empty()
 
     def _empty(self) -> None:
@@ -176,8 +175,8 @@ class Timeline:
 
         with self._lock:
             now = self._prune()
-            lo, hi = max(0, us - tolerance_us), us + tolerance_us
-            if us < now - self.horizon_us or lo <= self._gone_us:
+            lo, hi = us - tolerance_us, us + tolerance_us
+            if us < now - self.horizon_us or max(0, lo) <= self._gone_us:
                 return no(Reason.EXPIRED)
             if any(x.source is Source.SCREEN and x.span.start_us <= hi and x.span.end_us >= lo for x in self._losses):
                 return no(Reason.GAP)
@@ -242,12 +241,11 @@ class Timeline:
         if ref.width * ref.height > MAX_PIXELS:
             return None
         try:
-            with warnings.catch_warnings(), Image.open(BytesIO(jpeg), formats=["JPEG"]) as im:
-                warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(jpeg), formats=["JPEG"]) as im:
                 if im.size != (ref.width, ref.height):
                     return None
                 rgb = im.convert("RGB")
-        except (OSError, ValueError, Image.DecompressionBombError):
+        except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
             return None
         small = rgb.resize(fit_size(rgb.width, rgb.height, PRINT_EDGE), Image.Resampling.BOX)
         thumb = encode_jpeg(downscale(rgb, self.thumb_edge))
@@ -257,7 +255,7 @@ class Timeline:
         earliest = header.span.start_us - header.uncertainty_us
         if earliest > now:
             self.dropped[LossReason.INVALID] += 1  # the future
-        elif earliest <= self._cleared_us or header.span.end_us < now - self.horizon_us:
+        elif (self._cleared_us is not None and earliest <= self._cleared_us) or header.span.end_us < now - self.horizon_us:
             self.dropped[LossReason.LATE] += 1
         else:
             return True

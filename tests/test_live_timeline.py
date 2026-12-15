@@ -246,6 +246,24 @@ def test_clear_wins_over_a_frame_still_being_decoded(monkeypatch):
     assert not worker.is_alive() and t.stats()["frames"] == 0
 
 
+@pytest.mark.parametrize("error", [50 * MS, 500 * MS])
+def test_frames_at_the_very_start_of_a_session_are_kept(error):
+    t = timeline(*((i, i * 20 * MS, "A", {"error": error}) for i in range(5)))
+    assert t.stats()["frames"] == 5 and t.at(0, error).header.seq == 0
+    t = timeline((0, 0, "A"))
+    t.clear()  # a clear at time zero still counts
+    t.add_frame(ref(1, 0), picture())
+    assert t.stats()["frames"] == 0
+
+
+@pytest.mark.filterwarnings("error")
+def test_an_oversized_image_is_counted_not_raised():
+    out, t = BytesIO(), timeline(now=1 * S)
+    Image.new("L", (10000, 9000)).save(out, "JPEG")
+    t.add_frame(ref(1, 1 * S, size=(100, 100)), out.getvalue())
+    assert t.dropped[c.LossReason.INVALID] == 1
+
+
 def test_bad_input():
     t = timeline(now=1 * S)
     for frame, jpeg in ((ref(1, 1 * S), b"not a jpeg"), (ref(1, 1 * S), picture()[:2000]),
