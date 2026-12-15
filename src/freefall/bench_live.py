@@ -26,7 +26,7 @@ import subprocess
 import tempfile
 import time
 import wave
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from .config import Config
@@ -66,6 +66,7 @@ class RunResult:
     guard_blocked: int = 0
     guard_held: int = 0
     guard_tripped: str | None = None
+    effective: dict = field(default_factory=dict)  # providers the session really used
     actions: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -109,6 +110,18 @@ class GuardTripped(RuntimeError):
     """A frame showed content outside FixtureApp: stop the whole bench."""
 
 
+def selection(mode: str, cfg: Config, live_provider: str, planner: str) -> tuple[str, str]:
+    """(stt, live provider) for one run. A fake planner fakes the planner path only.
+
+    It must not replace speech-to-text in Live runs, nor become the planner of
+    a real `local` Live backend, which otherwise follows `cfg.provider`.
+    """
+    stt = "fake:" + REQUEST_TEXT if mode == "planner" and planner.startswith("fake") else cfg.stt
+    if live_provider in ("local", "local:") and planner.startswith("fake"):
+        live_provider = f"local:{cfg.provider}"
+    return stt, live_provider
+
+
 class CountingDecider:
     """Wraps a decider to count calls and images (for the cost estimate)."""
 
@@ -132,7 +145,7 @@ def decision_cost(counter: dict) -> float:
 # ------------------------------------------------------------------ bench
 class Bench:
     def __init__(self, cfg: Config, *, freefall: Path, fixture: Path, out_dir: Path, log=print):
-        self.cfg = cfg
+        self.cfg = self.base_cfg = cfg  # base_cfg never changes between runs
         self.freefall = freefall
         self.fixture = fixture
         self.out_dir = out_dir
@@ -154,24 +167,26 @@ class Bench:
         cannot see, so its two turns use FixtureApp's real AX positions,
         measured once by searching locally (freefall act, background mode)."""
 
-        async def locate(ident):
+        async def locate(ident, *frame):
             p = await asyncio.create_subprocess_exec(
-                str(self.freefall), "locate", "--app", "FixtureApp", "--id", ident,
+                str(self.freefall), "locate", "--app", "FixtureApp", "--id", ident, *frame,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
             out, _ = await p.communicate()
             return out.decode().strip()
 
         await self.fixture_up()
+        # `act` without a brain uses whole-display pixels. The planner sees the app's own frame.
         field = await locate("search-field")
+        field_in_app = await locate("search-field", "--in-app-frame")
         p = await asyncio.create_subprocess_exec(
             str(self.freefall), "act", "--mode", "background", "--app", "FixtureApp", f"click {field}", 'type "Jev"', "press enter",
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         await p.wait()
         await asyncio.sleep(0.5)
-        second = await locate("result-2")
-        if not field or not second:
+        second = await locate("result-2", "--in-app-frame")
+        if not field or not field_in_app or not second:
             raise RuntimeError("calibration failed: FixtureApp elements not found over AX")
-        return [f'click {field}\ntype "Jev"\npress enter\n', f'click {second}\ndone "opened the second result"\n']
+        return [f'click {field_in_app}\ntype "Jev"\npress enter\n', f'click {second}\ndone "opened the second result"\n']
 
     async def start_brain(self) -> None:
         from websockets.asyncio.server import serve
@@ -245,7 +260,8 @@ class Bench:
             from .providers.fake import FakeProvider
 
             session_mod.get_provider = lambda spec, cfg: FakeProvider("fixture", script=self.planner_scripts)
-        self.cfg.provider = planner
+        stt, live_provider = selection(mode, self.base_cfg, live_provider, planner)
+        self.hub.cfg = self.cfg = replace(self.base_cfg, provider=planner, stt=stt)
         await self.fixture_up()
         proc, s, fh = await self.client_up(self.out_dir / f"freefall-{mode}-{i}.log")
         tele = None
@@ -260,6 +276,9 @@ class Bench:
             else:
                 await s.live_start(live_provider)
                 await asyncio.sleep(1.5)  # let the first frames reach the model
+            r.effective = {"planner": self.cfg.provider, "stt": self.cfg.stt, "decider": self.cfg.decider,
+                           "live": s.live.backend.name if s.live else None,
+                           "live_stt": getattr(getattr(s.live.backend, "stt", None), "name", None) if s.live else None}
             stop = asyncio.Event()
             t0 = s.clock.now()
             r.speech_start, r.speech_end = t0 + span[0], t0 + span[1]
@@ -431,7 +450,7 @@ def _fmt(v, nd=0):
 
 async def bench_live(args, cfg: Config) -> int:
     root = Path(__file__).resolve().parents[2]
-    freefall = Path(args.freefall or root / "app/build/freefall")
+    freefall = Path(args.freefall or root / "app/build/freefall-client")
     fixture = Path(args.fixture or root / "app/build/FixtureApp.app")
     for p in (freefall, fixture):
         if not p.exists():
@@ -447,8 +466,6 @@ async def bench_live(args, cfg: Config) -> int:
     # leaves the machine; this measures Freefall's own pipeline.
     if args.live_provider.startswith("fake"):
         cfg.grounder = ""
-    if args.planner.startswith("fake"):
-        cfg.stt = "fake:" + REQUEST_TEXT
     if args.live_provider.startswith("fake") and args.planner.startswith("fake") and not args.decider:
         cfg.decider = "local"
     bench = Bench(cfg, freefall=freefall, fixture=fixture, out_dir=out_dir)
@@ -468,6 +485,8 @@ async def bench_live(args, cfg: Config) -> int:
                 except Exception as exc:
                     r = RunResult(mode, i, notes=[f"{type(exc).__name__}: {exc}"[:300]])
                 results.append(r)
+                with (out_dir / "results.jsonl").open("a") as fh:  # kept even if a later run crashes
+                    fh.write(json.dumps(asdict(r)) + "\n")
                 print(f"{mode:<8} run {i:>2}: {'OK ' if r.ok else 'FAIL'} end->act {_fmt(r.end_to_first_ms)} ms, "
                       f"act->verified {_fmt(r.action_to_verified_ms)} ms, end->verified {_fmt(r.end_to_verified_ms)} ms, "
                       f"frames/min {r.frames_per_min}, ${r.cost_usd:.4f}, guard held {r.guard_held} "
