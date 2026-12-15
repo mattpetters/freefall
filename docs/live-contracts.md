@@ -1,0 +1,175 @@
+# Live event contracts, version 1
+
+The experimental Live paths (fast commands, screen history, app audio, the
+audiovisual observer) share the types in `src/freefall/live/contracts.py` and
+the redacted trace in `src/freefall/live/trace.py`. Nothing in the runtime uses
+them yet, so adding them changes no behavior.
+
+## Example
+
+```python
+import io
+from dataclasses import replace
+
+from freefall.clock import SessionClock
+from freefall.live import contracts as c
+from freefall.live.trace import TraceKind, TraceWriter, stopwatch
+
+clock = c.SessionMicros(SessionClock())
+out = io.StringIO()  # a file opened for append in real use
+trace = TraceWriter(out, "s_1", clock)
+now = clock.now_us()
+
+
+def header(source, seq):
+    return c.Header(session="s_1", source=source, seq=seq, span=c.Span(start_us=now, end_us=now),
+                    uncertainty_us=40_000, basis=c.Basis.CLIENT, received_us=now)
+
+
+speech = c.SpeechUpdate(header=header(c.Source.MIC, 1), utterance_id="utt:1", generation=0,
+                        state=c.SpeechState.FINAL, text="mark Save", directed=True, complete=True)
+assert c.load_event(c.dump_event(speech)) == speech  # JSON, for fixtures and replay only
+
+intent = c.Intent(id="intent:1", utterance_id="utt:1", generation=0, kind=c.IntentKind.MARK, target="Save")
+frame = c.FrameRef(header=header(c.Source.SCREEN, 1), width=1280, height=800,
+                   display_id=1, geometry_rev=0, target_rev=0)
+with stopwatch() as took:
+    proposal = c.TargetProposal(
+        id="target:1", intent_id=intent.id, generation=0, frame=frame, window_id=7, identity="AXButton/Save",
+        box=c.Box(x0=10.0, y0=10.0, x1=90.0, y1=30.0), confidence=0.98, route="ax",
+        expires_us=now + 2_000_000)
+trace.emit(TraceKind.BIND, proposal, duration_us=took.us)
+
+# The last check before input. Read every field of the state now, not earlier.
+state = c.DispatchState(session="s_1", generation=0, now_us=clock.now_us(), paused=False,
+                        newest=frame, window_id=7)
+assert c.check_dispatch(speech, intent, proposal, state) is None
+trace.emit(TraceKind.DISPATCH, proposal, action_id="action:1")
+
+# The user said stop: the generation moved on, so the same action is refused.
+refused = c.check_dispatch(speech, intent, proposal, replace(state, generation=1))
+assert refused.reason is c.Reason.STALE_GENERATION
+trace.emit(TraceKind.CANCEL, refused, generation=0, action_id="action:1")
+assert "Save" not in out.getvalue()
+```
+
+## Time
+
+| Value | Meaning |
+|---|---|
+| `span` | When the thing happened, in integer microseconds on the brain's session timeline (zero is the start of `SessionClock`). |
+| `uncertainty_us` | Each end of `span` may be wrong by this much. Always set. |
+| `basis` | How `span` is known: `capture`, `samples`, `client`, `receipt` or `synthetic`. |
+| `received_us` | When the brain received it. It is not the capture time. |
+| `RawStamp` | A reading of any other clock. Subtracting stamps from two clocks raises an error. |
+| `duration_us` | How long a step took, from `stopwatch`. It is not a point in time. |
+
+The app and the brain each have a session clock that starts at zero, at
+different moments. Never use the app's numbers as session time. Convert them to
+`RawStamp(clock="client", us=to_us(ts))` and place them with a `ClockMapper`.
+If no mapping exists, the mapper returns `Abstention(UNMAPPED_CLOCK)`. A producer
+may then use the arrival time with `basis=receipt` and a wide uncertainty.
+
+What the app stamps today (from the Swift source, not measured):
+
+- Microphone chunks (media kind 2) carry the time of sending, after capture.
+  `Session.media` drops that stamp.
+- Frames (kind 1) carry the time after JPEG encoding, not the display time.
+  `Session.media` keeps it as `meta["client_ts"]`. `Frame.t` is the arrival time.
+
+Both are `basis=client`.
+
+## Rules
+
+1. **Who may authorize input.** Only a `SpeechUpdate` from the microphone that is
+   final, directed, complete and of the current generation. `Evidence.value`
+   (screen text, sounds, observer answers) is untrusted data. Never place it
+   where a model reads instructions.
+2. **Speech states.** Each update replaces the whole text of its utterance.
+   `stable` means all of `text` is settled, so read-only preparation may start.
+   `cancelled` carries no text.
+3. **Generation.** The runtime (task I) owns one counter per session. It adds one
+   on every stop, takeover and correction. Call `require_current` after every
+   await, and drop the item if it raises.
+4. **Interruption.** `suspected` pauses dispatch and keeps the generation.
+   `confirmed` carries the new generation and needs a kind. `dismissed` resumes.
+   Stop and takeover never wait for a planner.
+5. **Frames.** `header.seq` is the sequence number from the media header, so it
+   also works with `live.bindFrame`. Create a `FrameRef` only after the privacy
+   guard admits the frame. Media bytes travel beside the reference.
+6. **Revisions.** `geometry_rev` changes on any move, resize, crop or scale change.
+   `target_rev` changes when the captured app, window or privacy scope changes.
+7. **Dispatch.** `check_dispatch` adds to the safety gate, confirmations and
+   `live.bindFrame`. It replaces none of them. It requires a proposal re-found on
+   the newest frame. `max_frame_lag_us` can relax that, at the cost of acting on
+   an older frame. The planner's own actions keep their existing checks.
+8. **Not knowing.** Return `Abstention` with a reason. Never return a guess with low
+   confidence in place of one. A lookup that touches a `Loss` returns `GAP`.
+9. **Armed sounds.** A sound only fires an action the user already asked for. Keep
+   the arming `SpeechUpdate` and `Intent`, and pass those to `check_dispatch`.
+10. **IDs.** A fixed prefix and a number or hex token, such as `utt:3` or
+    `screen:1f`. `Header.id` writes the sequence number in hex.
+
+`dump_event` writes speech and labels in clear text. Use it for synthetic fixtures,
+never for logs. `repr` and validation errors leave private text out.
+
+## Interfaces
+
+| Protocol | Built by | Purpose |
+|---|---|---|
+| `SpeechStream` | C | Microphone audio in, speech updates and interruptions out |
+| `ClockMapper`, `TimelineIndex` | D | Clock mapping and bounded screen history |
+| `IntentParser`, `TargetResolver` | E | Local grammar, target proposals and re-finding |
+| `SoundCueDetector` | F | Armed sound cues |
+| `AVObserver` | G | Optional observer answers as `Evidence` |
+| `Clock`, `TraceWriter` | A | Session time and the trace |
+
+`TimelineIndex.clear()` is synchronous. The buffers must be gone when it returns.
+
+## Settings and media extension
+
+The four settings are `live_fast_commands`, `live_timeline`, `live_playback` and
+`live_observer`. All are off by default. `effective_settings` applies the rule
+that playback and the observer need the timeline. Only a literal `True` enables
+a setting.
+
+The media extension is a **proposal for tasks F, H and I**. The 13-byte media
+header does not change. The app lists these capabilities in `session.create`:
+
+| Capability | Promise |
+|---|---|
+| `live.timedMedia.v1` | Kind 1 stamps are the display time. Kind 2 and 4 stamps are the time of the first sample. All use the app's session clock. |
+| `live.playback.v1` | The app can send media kind 4: app audio, PCM16LE, 24 kHz, mono, with its own sequence numbers. |
+
+The brain accepts kind 4 only if the app advertised it, the effective setting is
+on, the brain asked for it, and the connection is loopback. Kind 4 never
+reaches speech-to-text. An app without these capabilities keeps today's behavior.
+An incompatible change gets a new name ending in `.v2`.
+
+## Trace
+
+One JSON record per line: `speech_start`, `speech_end`, `partial`, `intent`,
+`lookup`, `planner`, `bind`, `dispatch`, `ack`, `mark_visible`, `verify`,
+`cancel` and `drop`. `dispatch` means input was requested, `ack` that the app
+posted it, `mark_visible` that a mark was presented, and `verify` that the outcome
+was checked. Do not write one in place of another.
+
+No field accepts free text. `count` holds characters for speech, candidates for an
+abstention and lost items for `drop`. Invalid fields raise `ContractError`. A disk
+error stops the trace, prints one line and leaves the session running.
+`read_trace` rejects damaged, missing, reordered or mixed-session records.
+
+There is no trace setting yet. Task I decides when to create a `TraceWriter`.
+To turn it off, do not create one.
+
+## Fixtures
+
+`tests/live_fixtures` has `FakeClock`, `load()` and one synthetic session in
+`correction_v1.jsonl`: a brief screen change, a late frame, lost frames, a spoken
+correction and a final result that arrives too late. `correction_v1.trace.jsonl`
+is the trace that session must produce.
+
+## Changing a contract
+
+Ask task A. Both versions are 1. Readers reject unknown fields and versions, so
+any new field needs a version bump and new fixtures.
