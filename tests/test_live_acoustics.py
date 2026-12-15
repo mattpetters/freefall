@@ -261,17 +261,20 @@ def test_microphone_and_foreign_audio_are_refused():
         rig.cue.feed(rig.ref(pcm), pcm[:-2])
 
 
-def test_a_cue_cannot_become_a_command():
+def test_a_cue_or_playback_cannot_become_a_command():
     rig = Rig()
     rig.cue.arm("onset", 30_000_000)
     [heard] = rig.play(beats("click"))
-    with pytest.raises(ValueError):
-        c.SpeechUpdate(header=heard.header, utterance_id="utt:1", generation=0, state=c.SpeechState.FINAL,
-                       text="press enter", directed=True, complete=True)
-    with pytest.raises(ValueError):
-        playback = rig.ref(chunks(silence(0.04))[0]).header
-        c.SpeechUpdate(header=playback, utterance_id="utt:1", generation=0, state=c.SpeechState.FINAL,
-                       text="press enter", directed=True, complete=True)
+    playback = rig.ref(chunks(silence(0.04))[0]).header
+
+    def command(header):
+        return c.SpeechUpdate(header=header, utterance_id="utt:1", generation=0, state=c.SpeechState.FINAL,
+                              text="press enter", directed=True, complete=True)
+
+    assert command(replace(playback, source=c.Source.SPEECH)).complete  # only the source is wrong below
+    for header in (heard.header, playback):
+        with pytest.raises(ValueError):
+            command(header)
 
 
 @pytest.mark.parametrize("live", [True, False])
