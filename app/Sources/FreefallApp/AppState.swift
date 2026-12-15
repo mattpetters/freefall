@@ -67,8 +67,8 @@ final class AppState: ObservableObject {
     @Published var label: BuddyState = .idle
     @Published var tasks: [TaskRecord] = []
     @Published var draft = ""
-    @Published var listening = false
-    @Published var live = false
+    @Published var listening = false { didSet { overlay.model.micOpen = listening || live } }
+    @Published var live = false { didSet { overlay.model.micOpen = listening || live } }
     @Published var liveDetail: String?
     @Published var liveProvider: String { didSet { defaults.set(liveProvider, forKey: "liveProvider") } }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
@@ -92,13 +92,14 @@ final class AppState: ObservableObject {
         let d = UserDefaults.standard
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
         brainURL = d.string(forKey: "brainURL") ?? Freefall.defaultBrainURL
-        provider = d.string(forKey: "provider") ?? "OpenAI"
+        let saved = d.string(forKey: "provider") ?? "OpenAI"
+        provider = saved == "Local" ? "Ollama" : saved
         model = d.string(forKey: "model") ?? "gpt-6-luna"
         driveConsent = d.bool(forKey: "driveConsent")
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
         countdown = d.object(forKey: "countdown") as? Int ?? 3
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
-        followCursor = d.object(forKey: "followCursor") as? Bool ?? true
+        followCursor = d.object(forKey: "followCursor") as? Bool ?? false
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         onboarded = d.bool(forKey: "onboarded")
@@ -128,10 +129,59 @@ final class AppState: ObservableObject {
                                              keySaved: account.map { KeychainStore.has(account: $0) } ?? false)
     }
 
+    // MARK: - Your own model servers
+
+    @Published var serverModels: [String] = []
+    @Published var serverNote: String?
+
+    func serverURL(_ p: BrainLaunch.Provider) -> String { defaults.string(forKey: "server.\(p.vendor)") ?? p.baseURL ?? "" }
+
+    /// False when the text is not an address; the old one stays.
+    func setServerURL(_ raw: String, for p: BrainLaunch.Provider) -> Bool {
+        guard let u = BrainLaunch.normalizedBaseURL(raw) else { return false }
+        defaults.set(u, forKey: "server.\(p.vendor)")
+        objectWillChange.send()
+        return true
+    }
+
+    func pick(provider name: String) {
+        provider = name
+        model = BrainLaunch.provider(named: name).defaultModel
+        serverModels = []
+        serverNote = nil
+    }
+
+    /// Ask the server which models it has; picks the first when none is chosen.
+    func refreshModels(restart: Bool = true) {
+        let p = BrainLaunch.provider(named: provider)
+        guard p.isServer, let url = URL(string: serverURL(p) + "/models") else { return }
+        serverNote = "Looking for models"
+        var req = URLRequest(url: url, timeoutInterval: 5)
+        if let a = p.keyAccount, let k = KeychainStore.read(account: a) { req.setValue("Bearer \(k)", forHTTPHeaderField: "Authorization") }
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            let code = (resp as? HTTPURLResponse)?.statusCode
+            let ids = data.map(BrainLaunch.modelIDs) ?? []
+            DispatchQueue.main.async {
+                guard let self, self.provider == p.name else { return }
+                self.serverModels = code == 200 ? ids : []
+                switch code {
+                case nil: self.serverNote = "\(p.name) is not answering at \(self.serverURL(p))"
+                case 200: self.serverNote = ids.isEmpty ? "No model loaded in \(p.name)" : nil
+                case 401, 403: self.serverNote = "\(p.name) needs a key"
+                default: self.serverNote = "\(p.name) answered with an error (\(code!))"
+                }
+                if self.model.isEmpty, let first = ids.first {
+                    self.model = first
+                    if restart { self.brainSettingsChanged() }
+                }
+            }
+        }.resume()
+    }
+
     /// Plain-words check before a real run: does the picked provider have a key?
     var missingKey: String? {
         let p = BrainLaunch.provider(named: provider)
-        guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
+        guard !p.isServer, let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
@@ -152,6 +202,9 @@ final class AppState: ObservableObject {
         }
         brainNote = brain.running ? nil : "Starting the brain"
         let accounts = keyAccountsForBrain
+        // Where the picked server is. Not a key, so it is passed separately.
+        let picked = BrainLaunch.provider(named: provider)
+        brain.extraEnvironment = picked.isServer ? [BrainLaunch.baseURLVariable(picked): serverURL(picked)] : [:]
         brain.ensure(brainURL: brainURL, providerSpec: providerSpec, keys: { KeychainStore.keys(for: accounts) }) { [weak self] outcome in
             guard let self else { return }
             switch outcome {
@@ -220,7 +273,11 @@ final class AppState: ObservableObject {
             if !l.on && self.live { self.endLive(notify: false) }
         }
         s.events.say = { [weak self] text in self?.demoSaid = text }
-        s.events.label = { [weak self] l in self?.label = BuddyState(label: l.label) }
+        s.events.label = { [weak self] l in 
+            guard let self else { return }
+            let s = BuddyState(label: l.label)
+            self.label = s == .listening && !self.listening && !self.live ? .idle : s
+        }
         s.events.task = { [weak self] t in self?.taskUpdated(t) }
         s.events.commandDone = { [weak self] c, out in self?.commandDone(c, out) }
         s.events.clock = { [weak self] c in self?.clock(c) }
@@ -412,7 +469,13 @@ enum HistoryStore {
     }
     static func load() -> [TaskRecord] {
         guard let d = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([TaskRecord].self, from: d)) ?? []
+        var tasks = (try? JSONDecoder().decode([TaskRecord].self, from: d)) ?? []
+        // Nothing is running at launch: a task left open by a quit or crash is over.
+        for i in tasks.indices where tasks[i].state == "active" || tasks[i].state == "queued" {
+            tasks[i].state = "stopped"
+            tasks[i].ended = tasks[i].ended ?? tasks[i].started
+        }
+        return tasks
     }
     static func save(_ t: [TaskRecord]) {
         if let d = try? JSONEncoder().encode(Array(t.prefix(200))) { try? d.write(to: url, options: .atomic) }

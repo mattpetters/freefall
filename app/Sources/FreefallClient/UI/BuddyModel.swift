@@ -86,6 +86,11 @@ public final class BuddyModel: ObservableObject {
     }
 
     public var followPointer = true
+    /// Where the companion rests when it does not follow the pointer (nil = stays put).
+    public var dock: (() -> CGPoint)?
+    /// True only while the microphone is open. The brain also says "Listening"
+    /// when it is merely idle, and that must not look like an open mic.
+    public var micOpen = true
     /// Global frame of the visible pill (for click routing), set by the view.
     public var pillRect: CGRect?
     public var onStop: (() -> Void)?
@@ -111,6 +116,11 @@ public final class BuddyModel: ObservableObject {
 
     public func setLabel(_ label: String, detail: String? = nil) {
         let s = BuddyState(label: label)
+        if s == .listening && !micOpen {
+            // Ready, not listening. Let Done / Error finish their own few seconds.
+            if state != .done && state != .error { set(state: .idle, text: "") }
+            return
+        }
         set(state: s, text: s == .working ? String((detail ?? label).prefix(28)) : (s == .idle ? "" : label))
     }
 
@@ -205,9 +215,11 @@ public final class BuddyModel: ObservableObject {
                 p.scale = 1
                 clickRipple(at: f.end)
             }
-        } else if followPointer && state != .working && state != .waiting {
+        } else if (followPointer || dock != nil) && state != .working && state != .waiting {
             // Critically-damped-ish spring toward pointer + rest offset.
-            let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
+            let target = followPointer
+                ? CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
+                : dock!()
             let k = 120.0, damp = 2 * sqrt(k) * 0.72
             let ax = k * (target.x - p.tip.x) - damp * velocity.x
             let ay = k * (target.y - p.tip.y) - damp * velocity.y

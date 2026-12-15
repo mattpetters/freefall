@@ -22,6 +22,8 @@ public final class BrainProcess {
     private var stdinPipe: Pipe?
     public var startTimeout: TimeInterval = 25
     /// Overrides for tests; the app uses the defaults.
+    /// Settings for the brain that are not keys (the model server address).
+    public var extraEnvironment: [String: String] = [:]
     public var install: BrainLaunch.Install? = BrainProcess.readInstall()
     public var bundlePath = Bundle.main.bundlePath
     public var logURL = BrainProcess.defaultLogURL
@@ -110,7 +112,7 @@ public final class BrainProcess {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: cmd.executable)
         p.arguments = cmd.arguments
-        p.environment = BrainLaunch.childEnvironment(base: baseEnvironment, keys: keys)
+        p.environment = BrainLaunch.childEnvironment(base: baseEnvironment.merging(extraEnvironment) { _, new in new }, keys: keys)
         let log = logURL
         // Owner-only log (0600): it never holds keys, but it holds what the brain said.
         FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])

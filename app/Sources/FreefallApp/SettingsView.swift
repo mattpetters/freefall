@@ -77,7 +77,12 @@ struct SettingsView: View {
                     Text("Careful waits for the screen to settle after every step.").font(T.callout).foregroundStyle(P.ink2)
                 }
                 Toggle("Show the buddy", isOn: $state.showBuddy)
-                Toggle("Follow my cursor when idle", isOn: $state.followCursor)
+                Toggle(isOn: $state.followCursor) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Follow my cursor when idle")
+                        Text("Off: rests at the top of the screen and moves only to show a click.").font(T.callout).foregroundStyle(P.ink2)
+                    }
+                }
             }
             safetySection
             brainSection
@@ -122,8 +127,8 @@ struct SettingsView: View {
             LabeledContent("Provider and model") {
                 HStack {
                     Picker("", selection: Binding(get: { state.provider }, set: { name in
-                        state.provider = name
-                        state.model = BrainLaunch.provider(named: name).defaultModel
+                        state.pick(provider: name)
+                        state.refreshModels()
                         state.brainSettingsChanged()
                     })) {
                         ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
@@ -131,6 +136,9 @@ struct SettingsView: View {
                     TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
                         .onSubmit { state.brainSettingsChanged() }
                 }
+            }
+            if BrainLaunch.provider(named: state.provider).isServer {
+                ServerFields(state: state).id(state.provider)
             }
         }
     }

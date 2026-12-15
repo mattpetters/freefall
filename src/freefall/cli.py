@@ -49,7 +49,7 @@ def _config_from_args(args) -> Config:
 def _key_vendor(spec: str) -> str | None:
     """The vendor whose key a spec needs (None = no key needed)."""
     vendor, rest = split_spec(spec)
-    if vendor in {"local", "heuristic", "none", "fake", "ollama", "lmstudio", "vllm", "openai-compatible"}:
+    if vendor in {"local", "heuristic", "none", "fake", "atomic", "omlx", "custom", "ollama", "lmstudio", "vllm", "openai-compatible"}:
         return None
     if vendor == "structured":
         return _key_vendor(rest)
@@ -114,7 +114,7 @@ async def _local_servers(cfg: Config) -> list[tuple[str, str]]:
 
     out = []
     async with httpx.AsyncClient(timeout=0.5) as c:
-        for vendor in ("ollama", "lmstudio", "vllm"):
+        for vendor in ("atomic", "omlx", "lmstudio", "ollama", "vllm", "custom"):
             url = cfg.base_url(vendor)
             try:
                 r = await c.get(f"{url}/models")
