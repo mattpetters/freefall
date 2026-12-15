@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import httpx
 
+from ..config import is_loopback
 from .structured import answers, levels, validate
 
 
@@ -37,7 +38,10 @@ class JevDecider:
             items[q.name] = item
         evidence = {"text": text, "context": state or {}}
         body = {"model": self.model, "state": evidence, "questions": items}
-        if images:
+        if images and is_loopback(self.base_url):
+            # Local SystemOne servers (clef_mlx, clef-flash) read `images`, not `assets`.
+            body["images"] = [f.data_url() for f in images]
+        elif images:
             assets = {
                 str(uuid4()): {
                     "type": "image",

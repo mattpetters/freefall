@@ -14,6 +14,7 @@ import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # vendor -> env var names tried in order
 DEFAULT_KEY_ENVS: dict[str, list[str]] = {
@@ -97,6 +98,10 @@ class Config:
     # ws:// to a host that is not this Mac is refused unless this is set.
     dexter_allow_cleartext: bool = False
 
+    # Extra JSON fields for OpenAI-compatible chat requests, e.g.
+    # { chat_template_kwargs = { enable_thinking = false } } for Qwen.
+    extra_body: dict[str, Any] = field(default_factory=dict)
+
     # voice
     stt: str = "openai:gpt-4o-mini-transcribe"
     partial_every_s: float = 1.0
@@ -120,6 +125,9 @@ class Config:
             value = os.environ.get(name)
             if value:
                 return value
+        # A server on this Mac that was configured on purpose needs no key.
+        if is_loopback(self.base_url(vendor)) and self.base_url(vendor) != DEFAULT_BASE_URLS.get(vendor):
+            return "local"
         return None
 
     def api_key_source(self, vendor: str) -> str | None:
@@ -142,6 +150,10 @@ class Config:
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""
         return {f.name: getattr(self, f.name) for f in fields(self)}
+
+
+def is_loopback(url: str) -> bool:
+    return (urlsplit(url).hostname or "") in {"127.0.0.1", "localhost", "::1"}
 
 
 def _apply(cfg: Config, data: dict[str, Any]) -> None:

@@ -34,7 +34,9 @@ class OpenAICompatibleProvider:
     supports_audio_in = False
     vendor = "openai-compatible"
 
-    def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str | None = None):
+    def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str | None = None,
+                 extra_body: dict | None = None):
+        self.extra_body = extra_body or {}
         if vendor:
             self.vendor = vendor
         self.model = model
@@ -53,7 +55,7 @@ class OpenAICompatibleProvider:
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        return build_payload(self.model, messages, images, max_tokens)
+        return build_payload(self.model, messages, images, max_tokens) | self.extra_body
 
     async def stream(
         self,
@@ -91,4 +93,5 @@ class OpenAICompatibleProvider:
 
 def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompatibleProvider:
     key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
-    return OpenAICompatibleProvider(model, config.api_key(key_vendor), config.base_url(vendor), vendor=vendor)
+    return OpenAICompatibleProvider(model, config.api_key(key_vendor), config.base_url(vendor), vendor=vendor,
+                                    extra_body=getattr(config, "extra_body", None))
