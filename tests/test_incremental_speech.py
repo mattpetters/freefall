@@ -178,6 +178,7 @@ def test_prepares_before_the_end_and_gives_exactly_one_final():
     final = w.updates[-1]
     assert w.current(final) and final.header.span == c.Span(start_us=0, end_us=7 * 240_000)
     assert final.header.received_us > final.header.span.end_us and final.header.basis == "synthetic"
+    assert {e.header.source.value for e in w.log} == {"speech"}  # IDs never collide with audio chunks
     heads = [e.header.seq for e in w.log]
     assert heads == list(range(1, len(heads) + 1))
     assert w.interrupts() == [("suspected", "unknown", 0), ("dismissed", "unknown", 0)]

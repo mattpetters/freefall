@@ -508,7 +508,7 @@ class LocalSpeechStream:
         ref = self._ref
         assert ref is not None  # an utterance exists only after audio
         chunk_us = ref.samples * 1_000_000 // ref.rate  # the VAD decides per chunk
-        return Header(session=self.session, source=Source.MIC, seq=self._seq, span=span,
+        return Header(session=self.session, source=Source.SPEECH, seq=self._seq, span=span,
                       uncertainty_us=ref.header.uncertainty_us + chunk_us, basis=ref.header.basis,
                       received_us=self.clock.now_us())
 
