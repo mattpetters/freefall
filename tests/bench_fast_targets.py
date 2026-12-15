@@ -3,14 +3,15 @@
     python tests/bench_fast_targets.py [--ocr-ms 0]
 
 Not a live measurement. There is no app, microphone, capture or real text
-recognition here. OCR is a fake that returns known lines after --ocr-ms, and
-planner time is not included. Element tables have 150 entries, the client's limit.
+recognition here. OCR is a fake that returns known lines after --ocr-ms, with all
+reads in parallel, and planner time is not included. Each request resolves on three
+screens from the time of speech and on the newest one, then finds its target again.
+Element tables have 150 entries, the client's limit.
 """
 import argparse
 import asyncio
 import time
 from collections import defaultdict
-from dataclasses import replace
 from statistics import median, quantiles
 
 from freefall.live import contracts as c
@@ -23,7 +24,7 @@ from test_live_targets import CROP, button, el, frame
 # request -> x of the right target, or None when acting locally would be wrong
 CASES = {
     "click Save": 200, "click the Export button": 300, "mark Pricing": 400, "highlight the search field": 500,
-    "please press Play": 600, "click Don't Save": 700, "circle Total": 800,
+    "please press Play": 600, "click Don't Save": 700, "circle Total": 800, "click No thanks": 1000,
     "click Canvas Tool": 900, "mark Legend": 950,  # drawn text, not in the accessibility table
     "scroll down": 0, "scroll up a little": 0, "scroll down five lines": 0,
     "click Delete": None, "mark Delete": None, "click Archive": None, "click Missing": None, "click the red one": None,
@@ -32,17 +33,19 @@ CASES = {
 }
 
 
-def screen():
+def screen(ref):
     els = [button("Save", 200), button("Export", 300), el("AXStaticText", "Pricing", 400), button("Play", 600),
            dict(role="AXTextField", placeholder="Search", x=500, y=200, w=80, h=30), button("Don’t Save", 700),
            el("AXStaticText", "Total", 800), button("Delete", 200, 500), button("Delete", 400, 500),
-           button("Archive", 600, 500, enabled=False)]
+           button("Archive", 600, 500, enabled=False),
+           button("No", 800, 500), button("No thanks", 1000, 500)]
     els += [button(f"Item {n}", 120 + n % 10 * 90, 250 + n // 10 * 15, w=60, h=12) for n in range(150 - len(els))]
-    return Snapshot(frame(), 7, els, CROP)
+    return Snapshot(ref, 7, els, CROP)
 
 
 async def run(repeat, ocr_ms):
-    snap, clock = screen(), FakeClock(3_100_000)
+    clock = FakeClock(3_100_000)
+    *then, snap = [screen(frame(n, at)) for n, at in enumerate((900_000, 1_300_000, 1_700_000, 3_000_000), 1)]
     lines = [OcrText(t, c.Box(x0=x, y0=600.0, x1=x + 50, y1=620.0), 0.95) for t, x in (("Canvas Tool", 900.0), ("Legend", 950.0))]
 
     async def look(ref):
@@ -54,8 +57,10 @@ async def run(repeat, ocr_ms):
 
     parser, times, results = FastCommandParser(), defaultdict(list), {}
     for _ in range(repeat):
-        resolver = LocalTargetResolver("s", clock, look, ocr)
         for text, want in CASES.items():
+            resolver = LocalTargetResolver("s", clock, look, ocr)  # no text cached by another request
+            for s in then:
+                resolver.observe(s)
             speech = say(text)
             t0 = time.perf_counter()
             got = parser.parse(speech)
@@ -63,7 +68,7 @@ async def run(repeat, ocr_ms):
             if isinstance(got, c.Intent) and got.kind is c.IntentKind.PLAN:
                 route = "planner"
             elif isinstance(got, c.Intent) and got.target:
-                got = await resolver.propose(replace(got, refers_to=None), snap.frame)
+                got = await resolver.propose(got, snap.frame)
                 if isinstance(got, c.TargetProposal):
                     got = await resolver.refind(got, snap.frame)  # both halves of the path
                 route = got.route if isinstance(got, c.TargetProposal) else "abstain"

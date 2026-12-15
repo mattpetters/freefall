@@ -181,6 +181,59 @@ def test_ocr_needs_an_approved_crop_and_cannot_identify_a_field():
     assert Screen(snap(region=CROP), ocr=[line("Search")]).propose("click the search field").reason is R.MISSING
 
 
+@pytest.mark.parametrize("labels,hit", [(["No", "No thanks"], "No thanks"), (["No thanks"], "No thanks"), (["No"], "No")])
+def test_a_polite_ending_may_be_part_of_the_label(labels, hit):
+    els = [button(name, 200 + 200 * n) for n, name in enumerate(labels)]
+    assert Screen(snap(*els)).propose("click No thanks").identity.split(targets.SEP)[2] == hit
+    ocr = [line(name, 300 + 100 * n) for n, name in enumerate(labels)]
+    assert Screen(snap(region=CROP), ocr=ocr).propose("click No, thanks.").identity.split(targets.SEP)[2] == hit
+
+
+def test_an_ambiguous_full_label_does_not_fall_back_to_a_shorter_one():
+    s = Screen(snap(button("No"), button("No thanks", 400), button("No thanks", 600)))
+    assert s.propose("click No thanks").reason is R.AMBIGUOUS
+
+
+def spoken_screens():
+    return [snap(ref=frame(n, at), region=CROP) for n, at in ((1, 900_000), (2, 1_300_000), (3, 1_700_000), (9, 3_000_000))]
+
+
+def test_ocr_reads_the_spoken_screens_and_the_newest_one_at_the_same_time():
+    s, newest = history(*spoken_screens(), ocr=[line("Export")])
+    read, running, most = s.r.ocr, 0, 0
+
+    async def slow(ref, crop):
+        nonlocal running, most
+        running, most = running + 1, max(most, running + 1)
+        await asyncio.sleep(0.02)
+        running -= 1
+        return await read(ref, crop)
+
+    s.r.ocr = slow
+    p = s.propose("click Export", newest, now=False)
+    assert p.route == "ocr" and p.evidence == ("screen:1", "screen:2", "screen:3") and (most, s.ocr_calls) == (4, 4)
+    assert s.refind(p, newest).route == "ocr" and s.ocr_calls == 4  # each frame is read once
+    s.r.clear()
+    assert not s.r._text
+
+
+def test_a_reader_without_past_frames_says_unavailable_not_missing():
+    s, newest = history(*spoken_screens(), ocr=[line("Export")])
+
+    async def newest_only(ref, crop):
+        return [line("Export")] if ref == newest else None
+
+    s.r.ocr = newest_only
+    assert s.propose("click Export", newest, now=False).reason is R.UNAVAILABLE
+
+
+def test_one_target_seen_by_both_routes_is_one_target():
+    s, newest = history(Snapshot(frame(1, 1_200_000), 7, None, CROP),
+                        snap(button("Export"), ref=frame(2, 1_600_000), region=CROP),
+                        snap(button("Export"), ref=frame(3), region=CROP), ocr=[line("export")])
+    assert s.propose("click Export", newest, now=False).route == "ax"
+
+
 def test_slow_or_broken_readers_abstain():
     s = Screen(snap(region=CROP), ocr=[], timeout_s=0.01)
 
@@ -234,8 +287,8 @@ def test_refind_rejects_expired_older_and_foreign():
 
 
 # ---------------------------------------------------- what was on screen when spoken
-def history(*snaps):  # the utterance spans 1.0 to 2.0 s
-    s = Screen(*snaps)
+def history(*snaps, **kw):  # the utterance spans 1.0 to 2.0 s
+    s = Screen(*snaps, **kw)
     for x in snaps[:-1]:
         s.r.observe(x)
     return s, snaps[-1].frame
@@ -285,8 +338,8 @@ def test_unobserved_moments_are_a_gap_and_clear_forgets():
         s.r.observe(snap(ref=frame(n, 3_000_000)))
     assert len(s.r._seen) == targets.MAX_SNAPSHOTS
     s.clock.advance(60_000_000)
-    s.r.observe(snap(ref=frame(200, s.clock.us)))
-    assert len(s.r._seen) == 1
+    s.propose("click Save and scroll down", newest)  # any call drops what is too old, even a refused one
+    assert not s.r._seen
 
 
 def test_clear_during_a_look_brings_nothing_back():
