@@ -206,7 +206,9 @@ def live_request(data: dict[str, Any], *, loopback: bool, target_app: str | None
 
     `loopback` is whether the client connection stays on this Mac. Playback is
     allowed only for the app it was authorized for, and only while that app is
-    the session's target. Anything malformed counts as off.
+    the session's target. Malformed settings count as off. A bad `rev` raises
+    ValueError, because no report could answer it: the caller must catch that
+    and keep the current settings.
     """
     from .live.contracts import Reason, effective_settings
 
@@ -233,9 +235,9 @@ def live_report(request: LiveRequest, states: dict[str, tuple[str, str]] | None 
     """Data for the brain's `live.settings` event: what really runs.
 
     `states` maps a setting to (state, reason) as the runtime knows it. State is
-    one of LIVE_STATES, reason a contracts.Reason value or "". Pass "off" only
-    after the feature's work has ended and its buffers are cleared: the app
-    shows it as proof of that. An allowed setting missing from `states` is
+    one of LIVE_STATES, reason a contracts.Reason value or "". Pass "off" or
+    "unavailable" only after the feature's work has ended and its buffers are
+    cleared: the app takes either as proof of that. An allowed setting missing from `states` is
     reported as unsupported, never as running.
     """
     from .live.contracts import Reason

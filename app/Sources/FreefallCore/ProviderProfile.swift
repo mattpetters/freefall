@@ -178,8 +178,11 @@ public struct LiveSettingsReport: Decodable, Equatable, Sendable {
     public enum State: String, Decodable, Sendable {
         case off  // not running and its buffers are gone
         case ready  // accepted, starts with Live
-        case starting, on, degraded, unavailable
+        case starting, on, degraded
+        case unavailable  // cannot run; holds nothing either
         var running: Bool { self == .starting || self == .on || self == .degraded }
+        /// No work and no buffers, so a switch that should be off is off.
+        var ended: Bool { self == .off || self == .unavailable }
     }
     struct Feature: Decodable, Equatable, Sendable {
         var state: State
@@ -221,7 +224,7 @@ public struct LiveFeatureStatus: Equatable, Sendable {
 public struct LiveSettingsLink: Equatable, Sendable {
     public private(set) var report: LiveSettingsReport?
     public private(set) var sent: LiveSettingsRequest?
-    private var maybeOn: Set<LiveFeature> = []  // asked for or seen, and not reported off since
+    private var maybeOn: Set<LiveFeature> = []  // asked for or seen, and not reported ended since
 
     public init() {}
 
@@ -244,7 +247,7 @@ public struct LiveSettingsLink: Equatable, Sendable {
     public mutating func receive(_ r: LiveSettingsReport) {
         guard r.rev >= report?.rev ?? 0, r.rev <= sent?.rev ?? 0 else { return }
         report = r
-        let seen = Set(LiveFeature.allCases.filter { r.state($0) != .off })
+        let seen = Set(LiveFeature.allCases.filter { !r.state($0).ended })
         maybeOn = acknowledged ? seen : maybeOn.union(seen)
     }
 
