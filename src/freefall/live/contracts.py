@@ -154,7 +154,7 @@ class LossReason(StrEnum):
     LATE = "late"
     DISCONTINUITY = "discontinuity"
     CAPACITY = "capacity"
-    PRIVACY = "privacy"
+    PRIVACY = "privacy_guard"  # no value is shared with Reason: a trace stores either
     DISCONNECT = "disconnect"
     INVALID = "invalid"
 
@@ -400,14 +400,20 @@ class DispatchState:
     window_id: Annotated[int, Field(ge=0, le=0xFFFFFFFF)] | None = None
 
 
+# The app resends an unchanged screen every 1.0 s (CaptureOptions.heartbeat).
+MAX_FRAME_AGE_US = 1_500_000
+
+
 def check_dispatch(speech: SpeechUpdate, intent: Intent, proposal: TargetProposal | None,
-                   state: DispatchState, *, max_frame_lag_us: int = 0) -> Abstention | None:
+                   state: DispatchState, *, max_frame_lag_us: int = 0,
+                   max_frame_age_us: int = MAX_FRAME_AGE_US) -> Abstention | None:
     """None when these contracts allow input, else why not.
 
     This adds to the safety gate, confirmations and live.bindFrame. It
     replaces none of them. By default the proposal must have been re-found on
     the newest frame itself. `max_frame_lag_us` relaxes that for screens that
-    change constantly.
+    change constantly. The newest frame must itself be recent, because frames
+    the privacy guard drops never become `state.newest`.
     """
     def no(reason: Reason) -> Abstention:
         return Abstention(reason=reason)
@@ -440,6 +446,9 @@ def check_dispatch(speech: SpeechUpdate, intent: Intent, proposal: TargetProposa
         return no(Reason.WRONG_SESSION)
     if state.now_us >= proposal.expires_us:
         return no(Reason.EXPIRED)
+    age_us = state.now_us - new.header.span.end_us
+    if not -new.header.uncertainty_us <= age_us <= max_frame_age_us:
+        return no(Reason.EXPIRED)
     old = proposal.frame
     if old.target_rev != new.target_rev or proposal.window_id != state.window_id:
         return no(Reason.TARGET_CHANGED)
@@ -454,8 +463,12 @@ def check_dispatch(speech: SpeechUpdate, intent: Intent, proposal: TargetProposa
 
 
 def require_current(item: Any, generation: int) -> None:
-    """Raise if `item` belongs to another generation. Use after every await."""
-    if item.generation != generation:
+    """Raise unless `item` carries this generation. Use after every await.
+
+    `Abstention`, `Evidence`, frames and losses carry none, so they always
+    raise. For those, pass the speech, intent or proposal that was awaited on.
+    """
+    if getattr(item, "generation", None) != generation:
         raise ContractError("stale generation")
 
 

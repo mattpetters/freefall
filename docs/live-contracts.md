@@ -90,7 +90,9 @@ Both are `basis=client`.
    `cancelled` carries no text.
 3. **Generation.** The runtime (task I) owns one counter per session. It adds one
    on every stop, takeover and correction. Call `require_current` after every
-   await, and drop the item if it raises.
+   await, and drop the result if it raises. Pass it the speech, intent or proposal
+   that you awaited on. An `Abstention` or `Evidence` result has no generation, so
+   passing the result itself always raises.
 4. **Interruption.** `suspected` pauses dispatch and keeps the generation.
    `confirmed` carries the new generation and needs a kind. `dismissed` resumes.
    Stop and takeover never wait for a planner.
@@ -102,7 +104,10 @@ Both are `basis=client`.
 7. **Dispatch.** `check_dispatch` adds to the safety gate, confirmations and
    `live.bindFrame`. It replaces none of them. It requires a proposal re-found on
    the newest frame. `max_frame_lag_us` can relax that, at the cost of acting on
-   an older frame. The planner's own actions keep their existing checks.
+   an older frame. The newest frame must be at most `max_frame_age_us` old. The
+   default is 1.5 seconds, because the app resends an unchanged screen every second.
+   This refuses input when capture stalls or the privacy guard drops frames. The
+   planner's own actions keep their existing checks.
 8. **Not knowing.** Return `Abstention` with a reason. Never return a guess with low
    confidence in place of one. A lookup that touches a `Loss` returns `GAP`.
 9. **Armed sounds.** A sound only fires an action the user already asked for. Keep
