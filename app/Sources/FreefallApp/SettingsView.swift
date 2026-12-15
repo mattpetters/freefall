@@ -77,7 +77,12 @@ struct SettingsView: View {
                     Text("Careful waits for the screen to settle after every step.").font(T.callout).foregroundStyle(P.ink2)
                 }
                 Toggle("Show the buddy", isOn: $state.showBuddy)
-                Toggle("Follow my cursor when idle", isOn: $state.followCursor)
+                Toggle(isOn: $state.followCursor) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Follow my cursor when idle")
+                        Text("Off: rests at the top of the screen and moves only to show a click.").font(T.callout).foregroundStyle(P.ink2)
+                    }
+                }
             }
             safetySection
             brainSection

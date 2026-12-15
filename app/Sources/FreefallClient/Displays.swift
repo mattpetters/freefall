@@ -49,5 +49,12 @@ public enum Displays {
         return CGPoint(x: p.x, y: mainH - p.y)
     }
 
+    /// Resting tip for the companion: top centre of the main display, just under the menu bar.
+    public static var topDock: CGPoint {
+        let b = CGDisplayBounds(CGMainDisplayID())
+        let bar = screen(for: CGMainDisplayID()).map { $0.frame.maxY - $0.visibleFrame.maxY } ?? 0
+        return CGPoint(x: b.midX - Theme.Buddy.tipToCenter.width, y: b.minY + bar + 4)
+    }
+
     public static var pointer: CGPoint { CGEvent(source: nil)?.location ?? .zero }
 }

@@ -24,6 +24,18 @@ HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
 
 
+def plain_error(error):
+    """One sentence for the app. Never echoes provider text, which may quote the request."""
+    e = error or ""
+    if "Timeout" in e:
+        return "The model took too long to answer"
+    if "Connect" in e:
+        return "The model server is not running"
+    if "no frames" in e:
+        return "No screen image (Screen Recording is off?)"
+    return "The model returned an error"
+
+
 class Session:
     def __init__(self, cfg, ws=None):
         self.ws = ws
@@ -404,17 +416,22 @@ class Session:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh()
                 result = await b.run(t.title)
-            self.tasks.note(result.summary or result.status, t.id)
-            if result.status != "done":
+            # A dry run never changes the screen, so "unverified" is its normal end.
+            ok = result.status == "done" or (self.mode == "dry-run" and result.status == "unverified")
+            why = plain_error(result.error) if result.status == "error" else ""
+            self.tasks.note(why or result.summary or result.status, t.id)
+            if not ok:
                 self.stopped.add(t.id)
                 await self.emit(
                     "error",
                     code=result.status,
-                    message="Task ended without verification",
+                    message=why or "Task ended without verification",
                 )
-        except Exception:
+        except Exception as exc:
+            why = "The model took too long to answer" if isinstance(exc, TimeoutError) else "Task failed"
+            self.tasks.note(why, t.id)
             self.stopped.add(t.id)
-            await self.emit("error", code="task", message="Task failed")
+            await self.emit("error", code="task", message=why)
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
