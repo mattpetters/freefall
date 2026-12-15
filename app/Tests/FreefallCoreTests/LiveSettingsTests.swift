@@ -152,6 +152,21 @@ import Testing
         #expect(l.status(.playback, LiveSettings(), in: local, connected: true).level == .off)
     }
 
+    @Test func anUnavailableFeatureCountsAsEnded() throws {
+        var l = LiveSettingsLink()
+        l.receive(try report(0, [.observer: "unavailable"], reason: "unavailable"))  // at connect, switch off
+        _ = l.request(LiveSettings(), in: local)
+        #expect(l.unconfirmedOff.isEmpty)
+        _ = l.request(all(), in: local)
+        l.receive(try report(2, [.observer: "unavailable"], reason: "unavailable"))
+        _ = l.request(LiveSettings(), in: local)
+        l.receive(try report(3, [.observer: "unavailable"], reason: "unavailable"))
+        #expect(l.unconfirmedOff.isEmpty)
+        #expect(l.status(.observer, LiveSettings(), in: local, connected: true).level == .off)
+        l.receive(try report(3, [.observer: "ready"]))  // accepted is not ended
+        #expect(l.unconfirmedOff == [.observer])
+    }
+
     @Test func aBrainConfiguredOnIsToldOff() throws {
         var l = LiveSettingsLink()
         l.receive(try report(0, [.timeline: "ready"]))
