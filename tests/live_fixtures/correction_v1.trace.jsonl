@@ -1,0 +1,17 @@
+{"v":1,"n":0,"session":"fixture-1","kind":"speech_start","at_us":1560000,"media":{"start_us":1200000,"end_us":1500000},"uncertainty_us":5000,"generation":0,"utterance_id":"utt:1","source":"mic","state":"provisional","count":8}
+{"v":1,"n":1,"session":"fixture-1","kind":"partial","at_us":1560000,"media":{"start_us":1200000,"end_us":1500000},"uncertainty_us":5000,"generation":0,"utterance_id":"utt:1","source":"mic","state":"provisional","count":8}
+{"v":1,"n":2,"session":"fixture-1","kind":"partial","at_us":1860000,"media":{"start_us":1200000,"end_us":1800000},"uncertainty_us":5000,"generation":0,"utterance_id":"utt:1","source":"mic","state":"stable","count":12}
+{"v":1,"n":3,"session":"fixture-1","kind":"drop","at_us":2250000,"media":{"start_us":2000000,"end_us":2200000},"source":"screen","reason":"sequence_gap","count":2}
+{"v":1,"n":4,"session":"fixture-1","kind":"lookup","at_us":2250000,"media":{"start_us":1600000,"end_us":1600000},"uncertainty_us":5000,"frame_id":"screen:2","source":"screen","outcome":"ok","confidence":0.95}
+{"v":1,"n":5,"session":"fixture-1","kind":"cancel","at_us":2760000,"media":{"start_us":2400000,"end_us":2700000},"uncertainty_us":5000,"generation":1,"source":"mic","reason":"correction"}
+{"v":1,"n":6,"session":"fixture-1","kind":"cancel","at_us":2770000,"media":{"start_us":1200000,"end_us":2300000},"uncertainty_us":5000,"generation":0,"utterance_id":"utt:1","source":"mic","state":"cancelled","outcome":"rejected","reason":"stale_generation","count":0}
+{"v":1,"n":7,"session":"fixture-1","kind":"cancel","at_us":3100000,"media":{"start_us":1200000,"end_us":2300000},"uncertainty_us":5000,"generation":0,"utterance_id":"utt:1","source":"mic","state":"final","outcome":"rejected","reason":"stale_generation","count":17}
+{"v":1,"n":8,"session":"fixture-1","kind":"speech_start","at_us":4320000,"media":{"start_us":2400000,"end_us":4000000},"uncertainty_us":5000,"generation":1,"utterance_id":"utt:2","source":"mic","state":"final","count":23}
+{"v":1,"n":9,"session":"fixture-1","kind":"speech_end","at_us":4320000,"media":{"start_us":2400000,"end_us":4000000},"uncertainty_us":5000,"generation":1,"utterance_id":"utt:2","source":"mic","state":"final","count":23}
+{"v":1,"n":10,"session":"fixture-1","kind":"intent","at_us":4340000,"generation":1,"utterance_id":"utt:2","intent_id":"intent:1","outcome":"ok"}
+{"v":1,"n":11,"session":"fixture-1","kind":"bind","at_us":4340000,"media":{"start_us":4300000,"end_us":4300000},"uncertainty_us":5000,"generation":1,"intent_id":"intent:1","target_id":"target:1","frame_id":"screen:6","outcome":"ok","route":"ax","confidence":0.98}
+{"v":1,"n":12,"session":"fixture-1","kind":"dispatch","at_us":4340000,"media":{"start_us":4300000,"end_us":4300000},"uncertainty_us":5000,"generation":1,"intent_id":"intent:1","target_id":"target:1","action_id":"action:1","frame_id":"screen:6","outcome":"ok","route":"ax","confidence":0.98}
+{"v":1,"n":13,"session":"fixture-1","kind":"ack","at_us":4350000,"duration_us":1000,"generation":1,"action_id":"action:1","outcome":"ok"}
+{"v":1,"n":14,"session":"fixture-1","kind":"mark_visible","at_us":4360000,"duration_us":2000,"generation":1,"action_id":"action:1","outcome":"ok"}
+{"v":1,"n":15,"session":"fixture-1","kind":"verify","at_us":4370000,"duration_us":3000,"generation":1,"action_id":"action:1","outcome":"ok"}
+{"v":1,"n":16,"session":"fixture-1","kind":"lookup","at_us":4370000,"outcome":"abstain","reason":"gap","count":0}
