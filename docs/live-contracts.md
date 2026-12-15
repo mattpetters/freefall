@@ -26,7 +26,7 @@ def header(source, seq):
                     uncertainty_us=40_000, basis=c.Basis.CLIENT, received_us=now)
 
 
-speech = c.SpeechUpdate(header=header(c.Source.MIC, 1), utterance_id="utt:1", generation=0,
+speech = c.SpeechUpdate(header=header(c.Source.SPEECH, 1), utterance_id="utt:1", generation=0,
                         state=c.SpeechState.FINAL, text="mark Save", directed=True, complete=True)
 assert c.load_event(c.dump_event(speech)) == speech  # JSON, for fixtures and replay only
 
@@ -81,8 +81,9 @@ Both are `basis=client`.
 
 ## Rules
 
-1. **Who may authorize input.** Only a `SpeechUpdate` from the microphone that is
-   final, directed, complete and of the current generation. `Evidence.value`
+1. **Who may authorize input.** Only a `SpeechUpdate` that is final, directed,
+   complete and of the current generation. Its source is `speech`, which means
+   recognized from the microphone and from nothing else. `Evidence.value`
    (screen text, sounds, observer answers) is untrusted data. Never place it
    where a model reads instructions.
 2. **Speech states.** Each update replaces the whole text of its utterance.
@@ -114,6 +115,12 @@ Both are `basis=client`.
    the arming `SpeechUpdate` and `Intent`, and pass those to `check_dispatch`.
 10. **IDs.** A fixed prefix and a number or hex token, such as `utt:3` or
     `screen:1f`. `Header.id` writes the sequence number in hex.
+11. **Sequence numbers.** Each source has exactly one counter per session, so
+    `Header.id` names one observation. `mic` counts microphone chunks only.
+    `speech` is one counter shared by `SpeechUpdate` and spoken `Interruption`
+    events. Two producers must never number the same source separately. The one
+    permitted repeat is lookup `Evidence` about a frame: it carries that frame's
+    number, and its ID names the frame.
 
 `dump_event` writes speech and labels in clear text. Use it for synthetic fixtures,
 never for logs. `repr` and validation errors leave private text out.
@@ -138,18 +145,27 @@ The four settings are `live_fast_commands`, `live_timeline`, `live_playback` and
 that playback and the observer need the timeline. Only a literal `True` enables
 a setting.
 
-The media extension is a **proposal for tasks F, H and I**. The 13-byte media
-header does not change. The app lists these capabilities in `session.create`:
+The media extension was proposed to tasks F, H and I. **Task F (BP-6) has
+confirmed it**: both capabilities, kind 4 for app audio, and the unchanged
+13-byte media header. **Tasks H and I have not answered yet.** The app lists these capabilities in `session.create`:
 
 | Capability | Promise |
 |---|---|
-| `live.timedMedia.v1` | Kind 1 stamps are the display time. Kind 2 and 4 stamps are the time of the first sample. All use the app's session clock. |
+| `live.timedMedia.v1` | Kind 1 stamps are the display time. Kind 2 stamps are the time of the first sample. All use the app's session clock. |
 | `live.playback.v1` | The app can send media kind 4: app audio, PCM16LE, 24 kHz, mono, with its own sequence numbers. |
 
 The brain accepts kind 4 only if the app advertised it, the effective setting is
 on, the brain asked for it, and the connection is loopback. Kind 4 never
 reaches speech-to-text. An app without these capabilities keeps today's behavior.
 An incompatible change gets a new name ending in `.v2`.
+
+Task F added two clarifications about kind 4:
+
+1. A kind 4 stamp is always the time of the first sample, even when the app does
+   not advertise `live.timedMedia.v1`. An `AudioAligner` (task D) for playback
+   therefore needs `stamp_at_end=False`.
+2. When capture loses audio, the app skips one kind 4 sequence number. The aligner
+   then reports a `Loss` and re-anchors, even for a gap under its 200 ms threshold.
 
 ## Trace
 
