@@ -146,9 +146,25 @@ def test_corrupt_lines_are_rejected(line):
         c.load_event(line)
 
 
-def test_only_the_microphone_can_speak():
+def test_one_id_names_one_observation():
+    named = {}
+    for e in load():
+        if hasattr(e, "header") and not isinstance(e, c.Evidence):  # evidence carries its frame's id
+            assert named.setdefault(e.header.id, e) is e
+    assert {"mic:1", "speech:1", "screen:1"} <= set(named)
+
+
+def test_speech_and_microphone_chunks_cannot_share_a_source():
+    chunk, speech, interruption = find(c.AudioRef), find(c.SpeechUpdate), find(c.Interruption)
+    for event, source in ((chunk, c.Source.SPEECH), (speech, c.Source.MIC), (interruption, c.Source.MIC)):
+        with pytest.raises(ValueError):
+            replace(event, header=replace(event.header, source=source))
+    assert replace(interruption, header=replace(interruption.header, source=c.Source.INPUT))
+
+
+def test_only_recognized_speech_can_speak():
     speech = find(c.SpeechUpdate, utterance_id="utt:2")
-    for source in set(c.Source) - {c.Source.MIC}:
+    for source in set(c.Source) - {c.Source.SPEECH}:
         with pytest.raises(ValueError):
             replace(speech, header=replace(speech.header, source=source))
     with pytest.raises(ValueError):

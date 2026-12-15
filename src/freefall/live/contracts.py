@@ -63,7 +63,7 @@ Micros = Count
 Probability = Annotated[float, Field(ge=0, le=1)]
 SessionId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,80}$")]
 # IDs are a fixed prefix plus a number or hex token, so one cannot carry text.
-ID_PREFIXES = ("mic", "playback", "screen", "ax", "acoustic", "observer", "input",
+ID_PREFIXES = ("mic", "speech", "playback", "screen", "ax", "acoustic", "observer", "input",
                "utt", "intent", "target", "action")
 EventId = Annotated[str, StringConstraints(pattern=rf"^({'|'.join(ID_PREFIXES)}):[0-9a-f]{{1,32}}$")]
 Text = Annotated[str, StringConstraints(max_length=4000)]
@@ -75,7 +75,8 @@ class ContractError(ValueError):
 
 
 class Source(StrEnum):
-    MIC = "mic"
+    MIC = "mic"  # microphone chunks only
+    SPEECH = "speech"  # what was recognized in them: updates and interruptions
     PLAYBACK = "playback"  # application audio
     SCREEN = "screen"
     AX = "ax"
@@ -202,7 +203,7 @@ class Header:
 
     session: SessionId
     source: Source
-    seq: Count  # monotonic per session and source; delivery may be reordered
+    seq: Count  # one counter per session and source; delivery may be reordered
     span: Span  # when it happened
     uncertainty_us: Micros  # each end of `span` may be off by this much
     basis: Basis
@@ -284,7 +285,7 @@ class SpeechUpdate:
 
     @model_validator(mode="after")
     def _authority(self):
-        _require_source(self.header, Source.MIC)
+        _require_source(self.header, Source.SPEECH)
         if not self.utterance_id.startswith("utt:"):
             raise ValueError("not an utterance id")
         if self.state is SpeechState.CANCELLED and (self.text or self.words):
@@ -296,14 +297,14 @@ class SpeechUpdate:
 
 @contract
 class Interruption:
-    header: Header  # mic or input
+    header: Header  # speech (same counter as SpeechUpdate) or input
     generation: Count
     state: InterruptState
     kind: InterruptKind = InterruptKind.UNKNOWN
 
     @model_validator(mode="after")
     def _source(self):
-        _require_source(self.header, Source.MIC, Source.INPUT)
+        _require_source(self.header, Source.SPEECH, Source.INPUT)
         if self.state is InterruptState.CONFIRMED and self.kind is InterruptKind.UNKNOWN:
             raise ValueError("a confirmed interruption needs a kind")
         return self
