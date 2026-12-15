@@ -5,12 +5,13 @@ import SwiftUI
 /// Settings: 700 x 520, sidebar + grouped forms.
 struct SettingsView: View {
     enum Pane: String, CaseIterable, Identifiable {
-        case general = "General", voice = "Voice", models = "Models", safety = "Safety", shortcuts = "Shortcuts", privacy = "Privacy", about = "About"
+        case general = "General", voice = "Voice", live = "Live", models = "Models", safety = "Safety", shortcuts = "Shortcuts", privacy = "Privacy", about = "About"
         var id: String { rawValue }
         var icon: (String, Color) {
             switch self {
             case .general: return ("gearshape.fill", .gray)
             case .voice: return ("mic.fill", P.canopy)
+            case .live: return ("waveform", P.canopy)
             case .models: return ("cpu", P.sky)
             case .safety: return ("shield.fill", P.hold)
             case .shortcuts: return ("command", .gray)
@@ -45,6 +46,7 @@ struct SettingsView: View {
                 case .privacy: privacy
                 case .shortcuts: shortcuts
                 case .voice: voice
+                case .live: live
                 case .about: about
                 }
             }
@@ -244,6 +246,47 @@ struct SettingsView: View {
                 Text("The microphone opens only while you hold the talk keys.").font(T.callout).foregroundStyle(P.ink2)
             }
         }
+    }
+
+    var live: some View {
+        Form {
+            Section(header: FormHeader("Inputs in use")) {
+                LabeledContent(state.activeInputs.isEmpty ? "None" : state.activeInputs.joined(separator: ", ")) {
+                    Button("Stop") { state.stopInputs() }.disabled(!state.live && !state.listening && state.current == nil)
+                }
+                Text("Stop ends Live, the microphone and any running action. Esc twice does the same. The brain sees the screen while Freefall is connected.")
+                    .font(T.callout).foregroundStyle(P.ink2)
+            }
+            Section(header: FormHeader("Experiments for \(state.provider)")) {
+                ForEach(LiveFeature.allCases, id: \.self) { experiment($0) }
+                Button("Turn off all experiments") { state.turnOffExperiments() }
+                    .disabled(state.liveSettings.on.isEmpty && state.liveLink.unconfirmedOff.isEmpty)
+                Text("Off by default and saved for each provider. Turning one off ends its work and clears what it kept. None of them changes your provider.")
+                    .font(T.callout).foregroundStyle(P.ink2)
+            }
+        }
+    }
+
+    func experiment(_ f: LiveFeature) -> some View {
+        let status = state.liveStatus(f)
+        let on = state.liveSettings.on.contains(f)
+        let color: Color = [.off: P.ink3, .waiting: P.hold, .running: P.landed, .problem: P.cutaway][status.level] ?? P.ink3
+        return Toggle(isOn: Binding(get: { on }, set: { state.setLiveFeature(f, $0) })) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(f.title)
+                Text(f.detail).font(T.callout).foregroundStyle(P.ink2)
+                if f == .playback, on, let app = state.liveSettings.playbackApp {
+                    Text("Allowed app: \(AppState.appName(app))").font(T.callout).foregroundStyle(P.ink2)
+                }
+                if !status.text.isEmpty {
+                    HStack(spacing: 5) {
+                        Circle().fill(color).frame(width: 6, height: 6)
+                        Text(status.text).font(T.caption).foregroundStyle(P.ink2)
+                    }
+                }
+            }
+        }
+        .disabled(!on && state.liveSettings.block(f, in: state.liveContext) != nil)
     }
 
     var about: some View {

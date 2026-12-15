@@ -36,6 +36,7 @@ struct ProviderControls: View {
                 ProviderProfile.saved.removeAll { $0.name == old.name }
                 UserDefaults.standard.removeObject(forKey: "modelFor." + old.name)
                 UserDefaults.standard.removeObject(forKey: "transportFor." + old.name)
+                UserDefaults.standard.removeObject(forKey: LiveSettings.key(old.name))
                 state.brainSettingsChanged()
             }
         }
