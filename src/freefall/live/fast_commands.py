@@ -5,13 +5,16 @@
 
 No model runs here. A request becomes SCROLL, MARK or SELECT only when the whole
 sentence fits the grammar. Anything else (several steps, conditions, "that one",
-key presses, questions) becomes PLAN with the user's words unchanged, for the
-configured planner. A purely negative command ("don't click Save") abstains.
+key presses, questions, a bare "no") becomes PLAN with the user's words unchanged,
+for the configured planner. A purely negative command ("don't click Save") abstains.
 Stop words also abstain: the interruption path acts on those, never a planner.
 
 Parse again when speech is final, even if a stable prefix was parsed before. The
 intent ID depends on the parsed request, so a target prepared early is accepted
 by `check_dispatch` only if the final sentence asks for the same thing.
+
+A polite ending stays in `Intent.target`, because "No thanks" is also a label. Only
+the screen can tell, so the resolver tries each of `readings(target)`, longest first.
 
 Scroll amounts are lines (see `contracts.Intent`). The `scroll X Y DX DY` command
 takes screenshot pixels: multiply by `act.events.SCROLL_PX_PER_LINE`.
@@ -36,11 +39,19 @@ def _re(pattern: str) -> re.Pattern[str]:
 
 LEAD = _re(r"""^(?:(?:hey|ok|okay|um|uh|please|just|no|wait|actually|free\s?fall)\b[\s,.!]*
                |(?:can|could|would|will)\ you\b\s*)+""")
-# "now" stays: "Buy now" and "Update now" are labels.
-TRAIL = _re(r"(?:[\s,]+(?:please|thanks|thank\ you|for\ me)|[\s.,;:!?…]+)+$")
+FILLER = _re(r"^(?:(?:hey|um|uh|free\s?fall)\b|\W)*$")
+# "now" is not here: "Buy now" and "Update now" are labels.
+POLITE = r"[\s,]+(?:please|thanks|thank\ you|for\ me)"
+LAST_POLITE = _re(rf"{POLITE}$")
+TRAIL = _re(rf"(?:{POLITE}|[\s.,;:!?…]+)+$")
 STOP = _re(r"""^(?:stop|halt|abort|cancel|wait|hold\ on|never\ ?mind)
                (?:\ (?:it|that|this|now|everything|scrolling|clicking|moving))*$""")
 NEGATIVE = _re(r"^(?:don't|dont|do\ not|never|not)\b")
+# A negated command with the first word of its object, which may look like a verb ("Open File").
+NEGATED = _re(r"""\b(?:don't|dont|do\ not|never|not)\ (?:scroll\b
+                  |(?:click|tap|press|push|hit|select|choose|pick|mark|highlight|circle)(?:\ (?:on|in|into|the))*\ \S+|\w+)""")
+COMMAND = _re(r"""\b(?:scroll|click|tap|press|push|hit|select|choose|pick|mark|highlight|circle|point
+                  |open|close|type|show|find|play|go)\ \S""")
 NEW_CLAUSE = _re(r"[.,;:!?]\s|\b(?:then|but|instead|just)\b")
 # More than one step, a condition, a repetition or an exception.
 COMPLEX = _re(r"""[.,;:!?]\s|\b(?:and|then|or|but|if|unless|when|whenever|while|until|once|after|before|instead
@@ -69,6 +80,14 @@ def normalize(text: str) -> str:
     return " ".join(w for w in (w.strip('.,:;!?"()[]') for w in s.split()) if w)
 
 
+def readings(target: str) -> list[str]:
+    """What `target` may name, longest first: "No thanks please", "No thanks", "No"."""
+    out = [target]
+    while (shorter := LAST_POLITE.sub("", out[-1])) != out[-1]:
+        out.append(shorter)
+    return out
+
+
 class FastCommandParser:
     """`contracts.IntentParser`. Holds no speech."""
 
@@ -89,15 +108,18 @@ class FastCommandParser:
         said = TRAIL.sub("", LEAD.sub("", heard))
         if STOP.match(TRAIL.sub("", heard)) or STOP.match(said):
             return Abstention(reason=Reason.STOP)
-        if not said:
+        if FILLER.match(heard):
             return Abstention(reason=Reason.INCOMPLETE)
-        if NEGATIVE.match(said) and not NEW_CLAUSE.search(said):
+        if NEGATIVE.match(said) and not NEW_CLAUSE.search(said) and not COMMAND.search(NEGATED.sub("", said)):
             return Abstention(reason=Reason.UNSUPPORTED)  # nothing to do, and nothing a planner may act on
         simple = self._simple(said)
         if simple is None:
             # A planner acts, so it never starts from a prefix.
             return self._intent(speech, IntentKind.PLAN, text=speech.text) if final else Abstention(reason=Reason.NOT_FINAL)
         kind, target, dx, dy = simple
+        if target:
+            ending = TRAIL.search(heard)
+            target = " ".join([target, *re.findall(r"\w+", ending[0] if ending else "")])[:400]
         return self._intent(speech, kind, target=target, dx=dx, dy=dy)
 
     def _simple(self, said: str) -> tuple[IntentKind, str, int, int] | None:

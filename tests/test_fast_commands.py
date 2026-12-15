@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 
 from freefall.live import contracts as c
-from freefall.live.fast_commands import FastCommandParser, normalize
+from freefall.live.fast_commands import FastCommandParser, normalize, readings
 from live_fixtures import load
 
 K = c.IntentKind
@@ -39,8 +39,9 @@ def test_scroll(text, dx, dy, target):
 @pytest.mark.parametrize("text,kind,target", [
     ("mark Save", K.MARK, "Save"), ("highlight the search field", K.MARK, "search field"),
     ("point to Export", K.MARK, "Export"), ("circle the Save button.", K.MARK, "Save button"),
-    ("click Save", K.SELECT, "Save"), ("Click on the Save button, please.", K.SELECT, "Save button"),
-    ("okay, can you press Play for me", K.SELECT, "Play"), ("no, click Cancel", K.SELECT, "Cancel"),
+    ("click Save", K.SELECT, "Save"), ("Click on the Save button, please.", K.SELECT, "Save button please"),
+    ("okay, can you press Play for me", K.SELECT, "Play for me"), ("click No, thanks", K.SELECT, "No thanks"),
+    ("no, click Cancel", K.SELECT, "Cancel"),
     ("click Buy now", K.SELECT, "Buy now"),  # "now" belongs to the label
     ("click Don’t Save", K.SELECT, "Don't Save"), ("click Do Not Disturb", K.SELECT, "Do Not Disturb"),
 ])
@@ -57,6 +58,8 @@ def test_one_target(text, kind, target):
     "mark the email as read", "scroll to the bottom", "scroll down 500 lines", "scroll down zero lines", "scroll down 300 pixels",
     "double click Save", "right click Save", "open Safari", "what does Save do?", "how do I click Save",
     "don't scroll, click Save instead", "he said click Save",
+    "don't click Save click Cancel", "not that click Cancel", "don't scroll click Save", "don't click Save open Safari",
+    "no", "No.", "OK", "Okay", "actually", "please", "yes", "no thanks", "um, okay",
 ])
 def test_everything_else_keeps_its_exact_words_for_the_planner(text):
     i = parse(text)
@@ -65,7 +68,8 @@ def test_everything_else_keeps_its_exact_words_for_the_planner(text):
 
 @pytest.mark.parametrize("text", [
     "don't click Save", "Do not scroll down.", "never mark Save", "please don't click Save",
-    "no, don’t click Save", "dont click save", "can you not click Save", "don't scroll and don't click",
+    "no, don’t click Save", "dont click save", "don't click Open File", "don't open Safari",
+    "don't click the Select All button", "can you not click Save", "don't scroll and don't click",
 ])
 def test_a_negative_command_reaches_neither_the_fast_path_nor_the_planner(text):
     assert parse(text) == c.Abstention(reason=c.Reason.UNSUPPORTED)
@@ -83,7 +87,9 @@ def test_only_final_directed_complete_speech_becomes_a_command():
         assert parse(text, state=state, directed=False).reason is c.Reason.NOT_FINAL
     assert parse("click Save", directed=False).reason is c.Reason.NOT_DIRECTED
     assert parse("click Save", complete=False).reason is c.Reason.INCOMPLETE
-    assert parse("um, okay").reason is c.Reason.INCOMPLETE
+    for text in ("um", "Hey Freefall.", "...", ""):
+        assert parse(text).reason is c.Reason.INCOMPLETE
+    assert parse("no", state=c.SpeechState.STABLE).reason is c.Reason.NOT_FINAL
 
 
 def test_a_prefix_prepares_but_cannot_stand_in_for_a_different_final():
@@ -115,6 +121,11 @@ def test_shared_fixture_correction():
     i = FastCommandParser().parse(events[-1])  # "no mark the blue button"
     want = next(e for e in load() if isinstance(e, c.Intent))
     assert i == replace(want, id=i.id, refers_to=i.refers_to)
+
+
+def test_readings_keep_the_longest_label_first():
+    assert readings("No thanks please") == ["No thanks please", "No thanks", "No"]
+    assert readings("Save") == ["Save"] and readings("Thanks") == ["Thanks"]
 
 
 def test_normalize_ignores_style_but_not_signs():

@@ -13,10 +13,11 @@ the user or uses the planner.
 
 A label is first matched on the screens shown while the user spoke. That gives an
 identity (role and name). The identity is then found again on the newest frame,
-and only that frame supplies coordinates.
+and only that frame supplies coordinates. So OCR must also read recent past frames.
 
 Labels are app content. They are compared with what the user said and are never
-read as instructions. Snapshots hold labels in memory for at most HISTORY_US.
+read as instructions. Snapshots and OCR lines stay in memory only. Every call
+drops those older than HISTORY_US, and `clear` drops them all.
 """
 from __future__ import annotations
 
@@ -24,14 +25,14 @@ import asyncio
 import itertools
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable, Sequence
+from typing import Awaitable, Callable, Iterable, Sequence
 
 from ..elements import MAX_TEXT, ElementTable
 from .contracts import (
     MAX_FRAME_AGE_US, Abstention, Box, Clock, ContractError, Evidence, FrameRef, Intent, IntentKind, Reason,
     Span, TargetProposal,
 )
-from .fast_commands import normalize
+from .fast_commands import normalize, readings
 from .resolve import INTERACTIVE, ROLE_WORDS, TEXT_ROLES
 
 HISTORY_US = 10_000_000
@@ -69,21 +70,24 @@ class OcrText:
 
 
 Look = Callable[[FrameRef], Awaitable[Snapshot | None]]
-Ocr = Callable[[FrameRef, Box], Awaitable[Sequence[OcrText] | None]]  # None: no pixels or no reader
+# Text lines in a crop of a frame. Called for the newest frame AND for frames shown while the
+# user spoke, several at once, so the reader needs the pixels of recent frames. None means it
+# could not look (no pixels), which is not the same as [] (no text).
+Ocr = Callable[[FrameRef, Box], Awaitable[Sequence[OcrText] | None]]
 
 
 @dataclass(frozen=True)
 class _Hit:
     route: str
     role: str
-    name: str
+    name: str = field(repr=False)
     box: Box
     confidence: float = 1.0
     enabled: bool = True
 
     @property
-    def key(self) -> tuple[str, str, str]:
-        return self.route, self.role, normalize(self.name)
+    def key(self) -> tuple[str, str]:
+        return self.role, normalize(self.name)
 
 
 Wanted = Sequence[tuple[str, set[str] | None]]  # normalized label, roles allowed (None: any)
@@ -93,13 +97,19 @@ def _no(reason: Reason, candidates: int = 0) -> Abstention:
     return Abstention(reason=reason, candidates=candidates)
 
 
-def _wanted(target: str) -> Wanted:
-    """"Save button" is a label of that name, or a button named "Save"."""
-    label = normalize(target)
-    name, _, last = label.rpartition(" ")
-    if name and last in ROLE_WORDS:
-        return [(label, None), (name, ROLE_WORDS[last])]
-    return [(label, None)]
+def _wanted(target: str) -> list[Wanted]:
+    """One entry per reading of the target, best first. "Save button" is a label of
+    that name, or a button named "Save"."""
+    out: list[Wanted] = []
+    for label in map(normalize, readings(target)):
+        name, _, last = label.rpartition(" ")
+        typed = [(name, ROLE_WORDS[last])] if name and last in ROLE_WORDS else []
+        out.append([(label, None), *typed])
+    return out
+
+
+def _missing(result: _Hit | Abstention) -> bool:
+    return isinstance(result, Abstention) and result.reason is Reason.MISSING
 
 
 def _visible(snap: Snapshot, x0: float, y0: float, x1: float, y1: float) -> Box | None:
@@ -162,6 +172,25 @@ def _find_ax(snap: Snapshot, wanted: Wanted, select: bool) -> _Hit | Abstention:
     return hits[0] if hits else _no(Reason.MISSING)
 
 
+def _find_text(snap: Snapshot, wanted: Wanted, lines: Sequence[OcrText]) -> _Hit | Abstention:
+    # OCR cannot tell a text field from other text.
+    names = {want for want, roles in wanted if not (roles and roles <= TEXT_ROLES)}
+    hits = []
+    for line in lines:
+        b = line.box
+        box = _visible(snap, b.x0, b.y0, b.x1, b.y1) if normalize(line.text) in names else None
+        if box:
+            hits.append(_Hit("ocr", "text", line.text[:MAX_TEXT], box, line.confidence))
+    if len(hits) != 1:
+        return _no(Reason.AMBIGUOUS, len(hits)) if hits else _no(Reason.MISSING)
+    return hits[0] if hits[0].confidence >= MIN_OCR else _no(Reason.LOW_CONFIDENCE, 1)
+
+
+def _first(results: Iterable[_Hit | Abstention]) -> _Hit | Abstention:
+    """The first reading that is on screen at all, even if it is ambiguous there."""
+    return next((r for r in results if not _missing(r)), _no(Reason.MISSING))
+
+
 class LocalTargetResolver:
     """`contracts.TargetResolver` for one session. Use it from the session's event loop.
 
@@ -174,6 +203,7 @@ class LocalTargetResolver:
         self.session, self.clock, self.look, self.ocr, self.timeout_s = session, clock, look, ocr, timeout_s
         self.stats: Counter[str] = Counter()  # results by route or abstention reason. Holds no labels
         self._seen: dict[int, Snapshot] = {}  # by frame sequence number
+        self._text: dict[int, tuple[Snapshot, Sequence[OcrText]]] = {}  # OCR results, same keys
         self._ids = itertools.count(1)
         self._epoch = 0
 
@@ -183,13 +213,17 @@ class LocalTargetResolver:
         if snap.frame.header.session != self.session:
             raise ContractError("snapshot belongs to another session")
         self._seen[snap.frame.header.seq] = snap
+        self._prune()
+
+    def _prune(self) -> None:
         oldest = self.clock.now_us() - HISTORY_US
         self._seen = {n: s for n, s in sorted(self._seen.items())[-MAX_SNAPSHOTS:]
                       if s.frame.header.span.end_us >= oldest}
+        self._text = {n: t for n, t in self._text.items() if n in self._seen}
 
     def clear(self) -> None:
         self._epoch += 1  # a look in progress must not bring anything back
-        self._seen = {}
+        self._seen, self._text = {}, {}
 
     # ----------------------------------------------------------------- public
     async def propose(self, intent: Intent, frame: FrameRef,
@@ -201,6 +235,7 @@ class LocalTargetResolver:
 
     # --------------------------------------------------------------- internal
     async def _bounded(self, work) -> TargetProposal | Abstention:
+        self._prune()
         try:
             result = await asyncio.wait_for(work, self.timeout_s)
         except TimeoutError:
@@ -229,14 +264,19 @@ class LocalTargetResolver:
                 return _no(Reason.GAP)
             if any(self._other_target(s, now) for s in then):
                 return _no(Reason.TARGET_CHANGED)
-            found = [await self._find(s, wanted, select) for s in then]
+            # The newest screen goes along only so that its text is read at the same time.
+            screens = then if now in then else [*then, now]
+            found = (await asyncio.gather(*(self._find(s, wanted, select) for s in screens)))[:len(then)]
             hits = [f for f in found if isinstance(f, _Hit)]
             unsure = [f for f in found if isinstance(f, Abstention) and f.reason is not Reason.MISSING]
             if unsure or not hits:
                 return (unsure or found)[0]
-            if len({h.key for h in hits}) > 1:
-                return _no(Reason.AMBIGUOUS, len({h.key for h in hits}))
-            route, wanted = hits[0].route, [(normalize(hits[0].name), {hits[0].role})]
+            # OCR knows no roles, so across routes only the label can be compared.
+            known = [h for h in hits if h.route == "ax"] or hits
+            different = max(len({h.key for h in known}), len({normalize(h.name) for h in hits}))
+            if different > 1:
+                return _no(Reason.AMBIGUOUS, different)
+            route, wanted = known[0].route, [[(normalize(known[0].name), {known[0].role})]]
             sources = tuple(s.frame.header.id for s in then)
         hit = await self._find(now, wanted, select, route)
         return self._bind(hit, now, intent.id, intent.generation, select, sources)
@@ -255,7 +295,7 @@ class LocalTargetResolver:
         if now.window_id != old.window_id:
             return _no(Reason.TARGET_CHANGED)
         select = use == IntentKind.SELECT
-        hit = await self._find(now, [(normalize(name), {role})], select, old.route)
+        hit = await self._find(now, [[(normalize(name), {role})]], select, old.route)
         return self._bind(hit, now, old.intent_id, old.generation, select, old.evidence)
 
     def _bind(self, hit, snap, intent_id, generation, select, sources):
@@ -303,26 +343,28 @@ class LocalTargetResolver:
     def _other_target(a: Snapshot, b: Snapshot) -> bool:
         return (a.frame.target_rev, a.window_id) != (b.frame.target_rev, b.window_id)
 
-    async def _find(self, snap: Snapshot, wanted: Wanted, select: bool, route: str | None = None) -> _Hit | Abstention:
+    async def _find(self, snap: Snapshot, wanted: Sequence[Wanted], select: bool,
+                    route: str | None = None) -> _Hit | Abstention:
         """`route` is set when re-finding: an identity is only valid where it came from."""
         result = _no(Reason.UNAVAILABLE)
         if route != "ocr" and snap.elements is not None:
-            result = _find_ax(snap, wanted, select)
-            if not (isinstance(result, Abstention) and result.reason is Reason.MISSING):
+            result = _first(_find_ax(snap, w, select) for w in wanted)
+            if not _missing(result):
                 return result
         if route == "ax" or self.ocr is None or snap.region is None:
             return result
-        # OCR cannot tell a text field from other text.
-        names = {want for want, roles in wanted if not (roles and roles <= TEXT_ROLES)}
-        lines = await self.ocr(snap.frame, snap.region)
-        if lines is None:
-            return result
-        hits = []
-        for line in lines:
-            b = line.box
-            box = _visible(snap, b.x0, b.y0, b.x1, b.y1) if normalize(line.text) in names else None
-            if box:
-                hits.append(_Hit("ocr", "text", line.text[:MAX_TEXT], box, line.confidence))
-        if len(hits) != 1:
-            return _no(Reason.AMBIGUOUS, len(hits)) if hits else _no(Reason.MISSING)
-        return hits[0] if hits[0].confidence >= MIN_OCR else _no(Reason.LOW_CONFIDENCE, 1)
+        lines = await self._read(snap, self.ocr, snap.region)
+        return _no(Reason.UNAVAILABLE) if lines is None else _first(_find_text(snap, w, lines) for w in wanted)
+
+    async def _read(self, snap: Snapshot, ocr: Ocr, region: Box) -> Sequence[OcrText] | None:
+        """OCR once per frame and crop."""
+        seq, epoch = snap.frame.header.seq, self._epoch
+        known = self._text.get(seq)
+        if known and (known[0].frame, known[0].region) == (snap.frame, region):
+            return known[1]
+        lines = await ocr(snap.frame, region)
+        if epoch != self._epoch:
+            return None
+        if lines is not None and seq in self._seen:
+            self._text[seq] = snap, lines
+        return lines
