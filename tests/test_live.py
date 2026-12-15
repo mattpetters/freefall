@@ -217,6 +217,61 @@ def test_live_protocol_events_route_audio_and_stop():
     assert types.count("live.state") == 2
 
 
+def test_live_start_without_a_key_says_why_and_keeps_the_session(monkeypatch):
+    """Through the real Hub loop: an escaped error would drop the app's connection."""
+    import types
+
+    from freefall.server import Hub
+
+    for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+
+    class WS:
+        request = types.SimpleNamespace(path="/v1/session")
+
+        def __init__(self, *msgs):
+            self.msgs, self.sent, self.closed = list(msgs), [], None
+
+        async def recv(self):
+            return self.msgs.pop(0)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self.msgs:
+                raise StopAsyncIteration
+            return self.msgs.pop(0)
+
+        async def send(self, m):
+            self.sent.append(m)
+
+        async def close(self, *a):
+            self.closed = a
+
+    def event(kind, **data):
+        return json.dumps({"type": kind, "data": data})
+
+    async def run():
+        ws = WS(
+            event("session.create", client={"displays": []}, capabilities=["live"], mode="dry-run"),
+            event("live.start", provider="gemini-live:gemini-4-live"),
+            event("live.start", provider="openai-realtime:gpt-realtime-2.1"),
+        )
+        await Hub(Config(provider="fake:scripted", decider="local", grounder="")).websocket(ws)
+        return ws
+
+    ws = asyncio.run(run())
+    sent = [json.loads(m) for m in ws.sent if isinstance(m, str)]
+    states = [m["data"] for m in sent if m["type"] == "live.state"]
+    assert [s["on"] for s in states] == [False, False], sent
+    assert states[0]["error"] == "Live is cloud-only: no Gemini API key"
+    assert states[1]["error"] == "Live is cloud-only: no OpenAI API key"
+    assert all(len(s["error"]) <= 40 for s in states)  # the buddy label cuts at 40
+    assert not [m for m in sent if m["type"] == "error"]  # no second, vaguer message on top
+    assert ws.closed is None
+
+
 def test_scripted_models_need_dry_run_or_a_declared_target_app():
     async def run():
         s, _ = local_session()

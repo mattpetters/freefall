@@ -142,6 +142,12 @@ public struct LiveState: Codable, Equatable, Sendable {
     public var provider: String?
     public var fps: Double?
     public var error: String?
+
+    /// The line under the Live switch: the model while on, the reason when it ended on an error.
+    public var detail: String? {
+        guard on else { return error }
+        return provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((fps ?? 1).rounded())) fps" }
+    }
 }
 
 public struct LiveTranscript: Codable, Equatable, Sendable {
