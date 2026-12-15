@@ -512,6 +512,10 @@ import Testing
 
     @Test func bubbleTypesOnThenFades() {
         let b = BuddyModel.Bubble(text: "Found Jev. One result.", style: .say, start: 0)
+        #expect(b.text.prefix(b.visible(at: -0.1)).isEmpty)
+        #expect(b.visible(at: 0) == 0)
+        #expect(b.visible(at: .nan) == 0)
+        #expect(b.visible(at: .infinity) == b.text.count)
         #expect(b.visible(at: 0.1) < b.text.count)
         #expect(b.visible(at: 1.0) == b.text.count)
         #expect(b.opacity(at: 1.0) == 1)
