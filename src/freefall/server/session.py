@@ -489,7 +489,7 @@ class Session:
             raise LiveStartError(why) from exc
         if "sound.cues" in self.capabilities and getattr(backend, "speech_filter", None) is not None:
             from ..config import is_loopback
-            backend.cues_enabled = is_loopback(backend.url)
+            backend.cues_enabled = is_loopback(backend.url) or getattr(backend, "router", None) is not None
         grounder = None
         grounder_spec = getattr(backend, "grounder", "") or cfg.grounder
         if grounder_spec:

@@ -905,3 +905,27 @@ def test_local_multistep_request_survives_pause_and_router_timeout(monkeypatch):
         await b.close()
 
     asyncio.run(run())
+
+
+def test_live_planner_uses_newest_filtered_frame_during_pacing_gap():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.agent import LiveAgent
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        s, _ = local_session()
+        received = []
+
+        async def chat(messages, tools):
+            received.append(messages[-1]["content"][0]["image_url"]["url"])
+            return {"choices": [{"message": {"content": "Done"}}]}
+
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""), chat=chat)
+        LiveAgent(s, b, None, None)
+        await b.send_frame(s.ring.newest())
+        newest = s.ring.push(Frame(b"updated", 1280, 831, s.clock.now()))
+        await b._run_turn()
+        assert received == [newest.data_url()]
+        await b.close()
+
+    asyncio.run(run())

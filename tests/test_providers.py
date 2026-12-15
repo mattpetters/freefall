@@ -151,3 +151,73 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
     p = get_provider("gemini:gemini-3.5-flash-lite", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
     assert collect(p) == ["wait 1\n"]
     assert len(seen) == 2 and p.thinking is None
+
+
+def test_deepseek_flash_vision_stream_and_key_isolation(mock, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    cfg = cfg_with(monkeypatch, FREEFALL_CUSTOM_API_KEY="different-local-key")
+    cfg.extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
+    with pytest.raises(ProviderError, match="DeepSeek API key"):
+        get_provider("deepseek:deepseek-flash", cfg)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-test-value")
+    seen = mock(lambda request: sse([{"choices": [{"delta": {"content": "done"}}]}]))
+    assert collect(get_provider("deepseek:deepseek-flash", cfg)) == ["done"]
+    req, = seen
+    assert str(req.url) == "https://api.deepseek.com/chat/completions"
+    assert req.headers["authorization"] == "Bearer deepseek-test-value"
+    body = json.loads(req.content)
+    assert body["thinking"] == {"type": "disabled"} and "chat_template_kwargs" not in body
+    assert body["model"] == "deepseek-flash" and body["stream"]
+    assert body["messages"][-1]["content"][0]["type"] == "image_url"
+
+
+def test_hosted_planning_keeps_local_router_private(mock, monkeypatch, tmp_path):
+    from freefall.audio.stt import FakeSTT
+    from freefall.live import make_backend, cues, TOOLS
+    path = tmp_path / "models.toml"
+    path.write_text('provider = "custom:qwen4"\n[extra_body.chat_template_kwargs]\nenable_thinking=false\n')
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-test-value")
+    monkeypatch.setenv("FREEFALL_CUSTOM_API_KEY", "local-only")
+    cfg = load_config(path, {"provider": "deepseek:deepseek-flash"})
+    b = make_backend("local", cfg, stt=FakeSTT(""))
+    seen = mock(lambda request: httpx.Response(200, json={"choices": [{"message": {"content": '{"kind":"now"}'}}]}))
+
+    async def run():
+        await b.connect("system", TOOLS)
+        assert (await cues.route(b, "show newest issues", None))["kind"] == "now"
+        await b.send_frame(FRAME)
+        await b._chat(b._messages(), b.tools)
+        await b.close()
+
+    asyncio.run(run())
+    router, planner = seen
+    assert router.url.host == "127.0.0.1" and router.headers["authorization"] == "Bearer local-only"
+    assert json.loads(router.content)["model"] == "qwen4"
+    assert planner.url.host == "api.deepseek.com" and planner.headers["authorization"] == "Bearer deepseek-test-value"
+    body = json.loads(planner.content)
+    assert body["tools"] and body["thinking"]["type"] == "disabled"
+    assert "chat_template_kwargs" not in body and "image_url" in str(body["messages"])
+
+
+def test_profile_no_cross_provider_auth(monkeypatch):
+    cfg = cfg_with(monkeypatch, FREEFALL_PROFILE_BASE_URL="https://models.example/v1",
+                   FREEFALL_CUSTOM_API_KEY="never-forward", OPENAI_API_KEY="also-private")
+    monkeypatch.delenv("FREEFALL_PROFILE_API_KEY", raising=False)
+    p = get_provider("profile:vision-model", cfg)
+    assert "authorization" not in p.headers()
+    assert p.base_url == "https://models.example/v1"
+
+
+def test_profile_realtime_transport_and_scope(monkeypatch):
+    from freefall.live import make_backend
+    cfg = cfg_with(monkeypatch, FREEFALL_PROFILE_BASE_URL="https://models.example/v1",
+                   FREEFALL_PROFILE_API_KEY="synthetic")
+    with pytest.raises(ProviderError):
+        make_backend("profile-realtime:voice", cfg)
+    cfg.provider = "profile:vision"
+    assert make_backend("profile-realtime:voice", cfg).url() == "wss://models.example/v1/realtime?model=voice"
+    monkeypatch.setenv("FREEFALL_PROFILE_BASE_URL", "http://127.0.0.1:8000/v1")
+    assert make_backend("profile-realtime:voice", cfg).url().startswith("ws://127.0.0.1:8000/v1/realtime?")
+    monkeypatch.setenv("FREEFALL_PROFILE_BASE_URL", "http://models.example/v1")
+    with pytest.raises(ProviderError):
+        make_backend("profile-realtime:voice", cfg)

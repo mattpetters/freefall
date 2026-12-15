@@ -1,4 +1,4 @@
-"""Live mode on local models: nothing leaves the Mac.
+"""Local Live orchestration. A selected hosted planner receives accepted requests and screenshots.
 
     mic PCM -> energy VAD -> speech-to-text (`stt`, e.g. Parakeet on an MLX server)
             -> local addressee check when a loopback Clef server is configured
@@ -15,9 +15,11 @@ import asyncio
 import json
 import re
 import sys
+from time import perf_counter
 from typing import Any, AsyncIterator, Sequence
 
 from ..audio.stt import make_stt
+from ..providers.openai_compatible import planner_options
 from ..audio.vad import EnergyVAD
 from ..config import is_loopback, split_spec
 from ..decide import get_decider
@@ -47,11 +49,16 @@ class LocalLiveBackend:
         if not self.model:
             raise ValueError(f"local Live needs a planner model, e.g. local:custom:qwen4 (got {planner!r})")
         self.name = f"local:{self.vendor}:{self.model}"
-        self.grounder = planner  # finds elements on screen too, so no frame goes to a cloud grounder
+        self.grounder = planner  # grounding follows the selected planner
         self.cfg = config
         self.url = config.base_url(self.vendor)
         self.key = config.api_key(self.vendor)
-        self.extra = dict(getattr(config, "extra_body", None) or {})
+        self.extra = planner_options(self.vendor, config)
+        self.router = None
+        if self.vendor in {"deepseek", "profile"} and config.live_router:
+            vendor, model = split_spec(config.live_router)
+            if model and vendor not in {"deepseek", "profile"} and is_loopback(config.base_url(vendor)):
+                self.router = (vendor, model)
         self.chat = chat or self._chat
         self.stt = stt or make_stt(config.stt, config)
         # Local speech-to-text is cheap, but a 300 ms pause cuts sentences in half.
@@ -66,6 +73,7 @@ class LocalLiveBackend:
         self.tools: list[dict] = []
         self.history: list[dict] = []
         self.frame: Frame | None = None
+        self.latest_frame = None
         self.turn: asyncio.Task | None = None
         self.jobs: set[asyncio.Task] = set()
         self.pending: dict[str, asyncio.Future] = {}
@@ -224,7 +232,9 @@ class LocalLiveBackend:
             if generation != self.generation:
                 return
             try:
+                started = perf_counter()
                 text = (await self.stt.transcribe(pcm, RATE)).strip()
+                print(f"Live transcription ms={round((perf_counter()-started)*1000)}", file=sys.stderr, flush=True)
             except Exception as exc:
                 await self._stt_failed(exc)
                 return
@@ -235,6 +245,7 @@ class LocalLiveBackend:
                 self._start_turn(text)
                 return
             try:
+                routing_started = perf_counter()
                 # Only the read-only classifier is safe to repeat. A later
                 # utterance gets priority over retrying a stale request.
                 if utterance_id is None:
@@ -256,7 +267,7 @@ class LocalLiveBackend:
                 if generation != self.generation:
                     return
                 kind = intent["kind"]
-                print(f"Live intent kind={kind}", file=sys.stderr, flush=True)
+                print(f"Live intent kind={kind} ms={round((perf_counter()-routing_started)*1000)}", file=sys.stderr, flush=True)
                 if kind == "ignore":
                     return
                 if kind == "clarify":
@@ -312,6 +323,19 @@ class LocalLiveBackend:
     async def _chat(self, messages: list[dict], tools: list[dict]) -> dict:
         return await self._completion(messages, tools=tools)
 
+    async def intent_completion(self, messages, **options):
+        if self.router is None:
+            return await self._completion(messages, **options)
+        vendor, model = self.router
+        url, key = self.cfg.base_url(vendor), self.cfg.api_key(vendor)
+        if not is_loopback(url):
+            raise ProviderError("Intent router must run on this Mac")
+        headers = {"content-type": "application/json"}
+        if key and key != "local":
+            headers["authorization"] = f"Bearer {key}"
+        body = {"model": model, "messages": messages} | planner_options(vendor, self.cfg) | options
+        return await post_json(f"{url}/chat/completions", headers=headers, payload=body, base_url=url, timeout=10)
+
     async def _completion(self, messages: list[dict], **options) -> dict:
         headers = {"content-type": "application/json"} | ({"authorization": f"Bearer {self.key}"} if self.key and self.key != "local" else {})
         payload = {"model": self.model, "messages": messages, "max_tokens": 400, "temperature": 0.2} | self.extra | options
@@ -320,8 +344,18 @@ class LocalLiveBackend:
     async def _run_turn(self) -> None:
         drew = False
         try:
-            for _ in range(MAX_ROUNDS):
+            for step in range(MAX_ROUNDS):
+                started = perf_counter()
+                # Read the newest privacy-filtered capture at inference time.
+                # The paced stream may still be asleep after a long idle gap.
+                if self.latest_frame is not None:
+                    latest = self.latest_frame()
+                    if latest and (self.frame is None or latest.seq > self.frame.seq):
+                        self.frame = latest
+                seq = self.frame.seq if self.frame else 0
                 reply = await self.chat(self._messages(), self.tools)
+                print(f"Live planner vendor={self.vendor} round={step+1} frame={seq} "
+                      f"ms={round((perf_counter()-started)*1000)}", file=sys.stderr, flush=True)
                 u = reply.get("usage") or {}
                 await self.q.put(LiveEvent("usage", usage=Usage(in_text=int(u.get("prompt_tokens") or 0), out_text=int(u.get("completion_tokens") or 0))))
                 msg = ((reply.get("choices") or [{}])[0].get("message")) or {}
@@ -352,8 +386,9 @@ class LocalLiveBackend:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            print(f"Live planner failed vendor={self.vendor} error={type(exc).__name__}", file=sys.stderr, flush=True)
             await self.q.put(LiveEvent("error", text=f"{type(exc).__name__}: {exc}"[:200]))
-            await self.q.put(LiveEvent("transcript_out", text="The local model did not answer."))
+            await self.q.put(LiveEvent("transcript_out", text="The selected planner did not answer."))
             await self.q.put(LiveEvent("turn_complete"))
 
     async def _call(self, c: dict) -> dict:

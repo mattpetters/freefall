@@ -125,14 +125,14 @@ async def _local_servers(cfg: Config) -> list[tuple[str, str]]:
     return out
 
 
-KEY_ENV_FOR = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
+KEY_ENV_FOR = {"deepseek": "DEEPSEEK_API_KEY", "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
                "openrouter": "OPENROUTER_API_KEY"}
 
 # Freefall.app: provider names in Settings -> brain vendor. Keys live in the
 # login Keychain (service ai.freefall.app, account = env var name) and reach
 # only the brain the app starts, as that process's environment.
 APP_ID = "ai.freefall.app"
-APP_PROVIDERS = {"openrouter": "openrouter", "openai": "openai", "anthropic": "anthropic", "gemini": "gemini",
+APP_PROVIDERS = {"deepseek": "deepseek", "openrouter": "openrouter", "openai": "openai", "anthropic": "anthropic", "gemini": "gemini",
                  "local": "ollama", "demo": "fake"}
 # Set by Freefall.app on the brain it starts: the key env var names it supplied
 # from the Keychain (names only, never values). Present = the app started us.

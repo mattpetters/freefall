@@ -11,7 +11,7 @@ import Testing
         #expect(BrainLaunch.spec(provider: "Demo", model: "") == "fake:demo")
         #expect(BrainLaunch.spec(provider: "openai", model: "gpt-6-luna") == "openai:gpt-6-luna")
         #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-                                              "ATOMIC_API_KEY", "OMLX_API_KEY", "LMSTUDIO_API_KEY", "FREEFALL_CUSTOM_API_KEY"])
+                                              "ATOMIC_API_KEY", "OMLX_API_KEY", "LMSTUDIO_API_KEY", "FREEFALL_CUSTOM_API_KEY", "DEEPSEEK_API_KEY"])
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
     }
 
@@ -125,4 +125,20 @@ import Testing
         #expect(BrainLaunch.explain(logTail: "boom\nValueError: bad provider\n\n", port: 1) == "The brain stopped: ValueError: bad provider")
         #expect(BrainLaunch.explain(logTail: "", port: 1).contains("brain.log"))
     }
+}
+
+@Test func providerProfilesAndVisionDiscovery() throws {
+    #expect(BrainLaunch.spec(provider: "DeepSeek", model: "") == "deepseek:deepseek-flash")
+    #expect(BrainLaunch.provider(named: "DeepSeek").baseURL == "https://api.deepseek.com")
+    let data = Data(#"{"data":[{"id":"text","input_modalities":["text"]},{"id":"vision","input_modalities":["image","text"]},{"id":"vision"},{"id":"unknown"}]}"#.utf8)
+    #expect(BrainLaunch.modelIDs(data) == ["vision", "unknown"])
+    for address in ["http://remote.example", "https://key@host", "https://host/?key=secret", "https://host/#a"] {
+        #expect(ProviderProfile(name: "Test", address: address, model: "") == nil)
+    }
+    let first = try #require(ProviderProfile(name: "Test", address: "https://models.example", model: "m"))
+    let second = try #require(ProviderProfile(name: "Test2", address: "localhost:8080", model: "m"))
+    #expect(first.account != second.account)
+    #expect(first.address == "https://models.example/v1")
+    #expect(ProviderProfile(name: "DeepSeek", address: "https://models.example", model: "") == nil)
+    #expect(try JSONDecoder().decode(ProviderProfile.self, from: JSONEncoder().encode(first)) == first)
 }

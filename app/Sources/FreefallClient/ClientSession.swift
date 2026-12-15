@@ -698,7 +698,7 @@ public final class ClientSession {
         }
         let run = { [weak self] in
             guard let self, self.generation == ticket else { return }
-            let guardInput = self.live?.provider?.hasPrefix("local:") == true && backend.mode != .dryRun
+            let guardInput = self.live != nil && backend.mode != .dryRun
             let pinned = self.expectedApp
             self.work.async {
                 let out: ExecOutcome

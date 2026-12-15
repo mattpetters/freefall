@@ -122,12 +122,17 @@ freefall replay runs/                                                  # timing 
 
 ## Live mode (preview)
 
-Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (about one frame per second while you talk, fewer when idle) and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run.
+In **Settings → Models**, choose a planner and a Live connection. Selecting a different provider stops Live. Turn it on again when ready. The app remembers each provider’s model and Live connection.
+
+- **DeepSeek** defaults to `deepseek-flash`. Save a DeepSeek Platform bearer key in Keychain, then use **Connect** to refresh the model list. [DeepSeek’s model table](https://api-docs.deepseek.com/quick_start/pricing) identifies the current revision behind this moving alias. Freefall disables thinking for interactive calls.
+- **Add provider** saves an OpenAI-compatible Chat Completions endpoint. Enter the API base including its version path. HTTPS is required outside loopback. Each profile has a separate Keychain account. Discovery reads `GET /models` and filters known text-only models. Enter an ID manually if discovery is unavailable. The model must support images and tool calls.
+- **Selected planner · HTTP** runs speech segmentation, transcription and routing separately from planning. A hosted planner receives accepted requests, tool context and screenshots. The desktop app preserves a configured loopback planner for intent routing when switching to DeepSeek or a profile. For an explicit local router set `live_router = "custom:qwen4"` with your actual local server and model, and configure a loopback Clef decider. Speech transcription and verification use their own configured endpoints.
+- **Realtime WebSocket** sends microphone audio and screen updates to the chosen service. OpenAI Realtime and Gemini Live use separate credentials. A compatible profile can also use the OpenAI Realtime protocol at its base URL plus `/realtime`. Enter its realtime model ID and press Return. A Chat Completions endpoint alone does not imply Realtime support.
+- **Diagnostics** in `~/Library/Logs/Freefall/brain.log` report transcription, filtering, intent, planner and tool durations. Compare the same request across providers. Tool dispatch alone cannot prove that the task succeeded.
 
 - **Tools.** `act` runs command lines, `find` resolves a described target from the target app's accessibility tree first and falls back to a grounding model, `check` asks the decision model whether something is done, `say` shows text in the speech bubble, and `task` hands longer multi-step work to the regular planner.
 - **Same safety.** Every action goes through the same gate as the rest of Freefall: risk check, confirmation for sends and deletes, dry-run, Background and Drive modes, and Esc twice. Raw coordinates are only accepted near something `find` returned.
 - **Privacy.** With a target app set, only that app is captured and read: accessibility lookups read the target app only, password field values are never read, and anything outside the target app's windows is masked out of the frames.
-- **Local.** `live_provider = "local"` runs Live on your own servers with no key: `stt` hears you (for example Parakeet on an MLX server), `provider` sees the screen and picks the tools, and `decider` checks risk. The app uses it by itself when the selected model is a local server.
 - **Marks.** Ask "where is...", "circle..." or "point at...": `draw` puts circles, boxes, arrows, underlines and labels on your screen. Drawing never clicks or types.
 - **Cloud providers.** `gemini-live:<model>` (default for cloud models) or `openai-realtime:<model>`. `qwen:<model>` (Qwen Omni realtime) is experimental and untested: the CLI can use it, the app never offers it. `fake:fixture` runs offline for tests.
 

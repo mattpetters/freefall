@@ -105,10 +105,12 @@ class OpenAIRealtimeBackend:
         return {"type": "session.update", "session": session}
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
+        url = self.url()
+        headers = {"Authorization": f"Bearer {self._key}"} if self._key != "local" else {}
         self._cm = connect(
-            self.url(),
-            ssl=ssl.create_default_context(cafile=certifi.where()),
-            additional_headers={"Authorization": f"Bearer {self._key}"},
+            url,
+            ssl=ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None,
+            additional_headers=headers,
             max_size=16 << 20,
         )
         self._ws = await self._cm.__aenter__()

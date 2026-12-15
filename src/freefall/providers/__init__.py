@@ -27,6 +27,8 @@ VENDORS: dict[str, str] = {
     "atomic": "openai_compatible",
     "omlx": "openai_compatible",
     "custom": "openai_compatible",
+    "deepseek": "openai_compatible",
+    "profile": "openai_compatible",
     "ollama": "openai_compatible",
     "lmstudio": "openai_compatible",
     "vllm": "openai_compatible",

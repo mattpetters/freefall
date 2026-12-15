@@ -87,7 +87,7 @@ async def route(backend, text, cue):
                       required=[*SCHEMA["required"], "followup"])
     messages = [{"role": "system", "content": prompt},
                 {"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
-    result = await backend._completion(messages, response_format={
+    result = await backend.intent_completion(messages, response_format={
         "type": "json_schema", "json_schema": {"name": "intent", "strict": True, "schema": schema}
     }, temperature=0, max_tokens=180, chat_template_kwargs={"enable_thinking": False})
     return json.loads(result["choices"][0]["message"]["content"])

@@ -18,6 +18,8 @@ from urllib.parse import urlsplit
 
 # vendor -> env var names tried in order
 DEFAULT_KEY_ENVS: dict[str, list[str]] = {
+    "deepseek": ["DEEPSEEK_API_KEY"],
+    "profile": ["FREEFALL_PROFILE_API_KEY"],
     "openai": ["OPENAI_API_KEY"],
     "anthropic": ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
     "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
@@ -36,6 +38,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
 }
 
 DEFAULT_BASE_URLS: dict[str, str] = {
+    "deepseek": "https://api.deepseek.com",
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
@@ -115,6 +118,7 @@ class Config:
     partial_every_s: float = 1.0
 
     # live mode (README: Live mode)
+    live_router: str = ""  # optional private, loopback intent model
     live_provider: str = "gemini-live:gemini-4-live"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
@@ -207,6 +211,12 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         if os.environ.get(env):
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env]))
     if overrides:
+        # The Mac app overrides the planner. Preserve a configured loopback
+        # planner for private intent classification before applying that override.
+        if not cfg.live_router and overrides.get("provider"):
+            vendor, model = split_spec(cfg.provider)
+            if model and is_loopback(cfg.base_url(vendor)):
+                cfg.live_router = cfg.provider
         _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
     return cfg
 

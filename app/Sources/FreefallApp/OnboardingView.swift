@@ -138,14 +138,13 @@ struct OnboardingView: View {
     // MARK: - Pick a model
 
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider) }
-    var hasKey: Bool { chosen.isServer || chosen.keyAccount.map { KeychainStore.has(account: $0) } ?? true }
+    var hasKey: Bool { (chosen.isServer && chosen.vendor != "deepseek") || chosen.keyAccount.map { KeychainStore.has(account: $0) } ?? true }
 
     @ViewBuilder var modelPicker: some View {
         let _ = keySaved  // re-read the Keychain after Save
         HStack(spacing: 8) {
             Picker("", selection: Binding(get: { chosen.name }, set: { name in
                 state.pick(provider: name)
-                state.refreshModels()
                 keyDraft = ""
             })) {
                 ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }

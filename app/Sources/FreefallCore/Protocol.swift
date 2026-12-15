@@ -122,9 +122,9 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// the offline fake stay reachable from `freefall-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-4-live"
-    /// Local Live: the selected model, the brain's speech-to-text and voice (no key, nothing leaves the Mac).
+    /// Local orchestration uses the selected planner and configured speech services, which may be hosted.
     public static let local = "local"
-    public static let appVendors: Set<String> = ["gemini-live", "gemini", "openai-realtime", "realtime", "openai", "local"]
+    public static let appVendors: Set<String> = ["gemini-live", "gemini", "openai-realtime", "realtime", "openai", "local", "profile-realtime"]
 
     /// `spec` when the app may use it; otherwise local Live with a local model, else the cloud default.
     public static func forApp(_ spec: String?, localModel: Bool = false) -> String {

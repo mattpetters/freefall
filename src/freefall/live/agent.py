@@ -173,6 +173,8 @@ class LiveAgent:
     ):
         self.s = session
         self.backend = backend
+        if hasattr(backend, "latest_frame"):
+            backend.latest_frame = session.ring.newest
         self.resolver = resolver
         self.decider = decider
         self.crop_below = crop_below
@@ -396,11 +398,12 @@ class LiveAgent:
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
+            self.input_error = None
+            self.pending_text = None
             if self.restore_after_turn or self.expected_app:
                 await s.emit("live.restoreFocus")
                 self.expected_app = ""
                 self.restore_after_turn = False
-                self.input_error = None
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
@@ -616,7 +619,7 @@ class LiveAgent:
                 resolved, err = await self._resolve_line(line.strip())
                 if err:
                     return {"ok": False, "done": done, "error": err}
-                if self.in_local_desktop and "live.focus" in self.s.capabilities:
+                if self.s.mode in ("background", "drive") and "live.focus" in self.s.capabilities:
                     cmd = parse_line(resolved)
                     if isinstance(cmd, Command) and cmd.verb == "type":
                         self.pending_text = cmd.args["text"]
