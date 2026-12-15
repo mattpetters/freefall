@@ -157,14 +157,14 @@ def test_only_the_microphone_can_speak():
         replace(speech, state=c.SpeechState.CANCELLED, complete=False)  # still has text
 
 
-def dispatch(speech=None, intent=None, proposal="fixture", lag=0, **state):
+def dispatch(speech=None, intent=None, proposal="fixture", lag=0, age=c.MAX_FRAME_AGE_US, **state):
     base = dict(session="fixture-1", generation=1, now_us=4_400_000, paused=False,
                 newest=find(c.TargetProposal).frame, window_id=7)
     result = c.check_dispatch(
         replace(find(c.SpeechUpdate, utterance_id="utt:2"), **(speech or {})),
         replace(find(c.Intent), **(intent or {})),
         find(c.TargetProposal) if proposal == "fixture" else proposal,
-        c.DispatchState(**{**base, **state}), max_frame_lag_us=lag)
+        c.DispatchState(**{**base, **state}), max_frame_lag_us=lag, max_frame_age_us=age)
     return result and result.reason
 
 
@@ -186,7 +186,12 @@ def test_dispatch_needs_current_final_directed_speech():
 
 def test_dispatch_needs_a_fresh_matching_target():
     R, frame = c.Reason, find(c.TargetProposal).frame
-    assert dispatch(now_us=6_300_000) is R.EXPIRED
+    assert dispatch(now_us=6_299_999, age=10_000_000) is None
+    assert dispatch(now_us=6_300_000, age=10_000_000) is R.EXPIRED  # the proposal's own expiry
+    assert dispatch(now_us=5_800_000) is None
+    assert dispatch(now_us=5_800_001) is R.EXPIRED  # capture stalled
+    assert dispatch(now_us=4_295_000) is None
+    assert dispatch(now_us=4_294_999) is R.EXPIRED  # from the future, beyond its uncertainty
     assert dispatch(window_id=8) is R.TARGET_CHANGED
     assert dispatch(window_id=None) is R.TARGET_CHANGED
     assert dispatch(newest=None) is R.MISSING
@@ -260,6 +265,22 @@ def test_a_failed_trace_write_does_not_stop_the_session(capsys):
     trace.emit(TraceKind.DROP)
     trace.emit(TraceKind.DROP)
     assert out.writes == 1 and "OSError" in capsys.readouterr().err
+
+
+def test_every_reason_reads_back_as_itself():
+    out = io.StringIO()
+    trace = TraceWriter(out, "s", FakeClock())
+    reasons = [*c.LossReason, *c.Reason]
+    for reason in reasons:
+        trace.emit(TraceKind.DROP, reason=reason)
+    assert all(a.reason is b for a, b in zip(read_trace(out.getvalue().splitlines()), reasons, strict=True))
+
+
+def test_items_without_a_generation_are_never_current():
+    c.require_current(find(c.Intent), 1)
+    for item in (find(c.Intent), c.Abstention(reason=c.Reason.GAP), find(c.Evidence)):
+        with pytest.raises(c.ContractError):
+            c.require_current(item, 0)
 
 
 def test_the_documented_example_runs():
