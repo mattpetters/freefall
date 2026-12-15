@@ -567,9 +567,10 @@ public final class ClientSession {
         case "live.prepareInput":
             if let data = try? env.payload([String: String].self), let key = data["query_id"],
                let text = data["text"], !stopped, live != nil {
+                let identity = expectedApp?.bundleIdentifier ?? data["app"] ?? ""
                 work.async { [weak self] in
                     guard let self else { return }
-                    let result = self.inputFocus.prepare(appName: data["app"] ?? "", text: text,
+                    let result = self.inputFocus.prepare(appName: identity, text: text,
                                                          navigation: data["navigation"] == "yes")
                     DispatchQueue.main.async {
                         self.send("live.focusResult", ["query_id": key, "status": result])

@@ -570,3 +570,10 @@ import Testing
     let other = window.offsetBy(dx: 1200, dy: 0)
     #expect(!verified(42, other, [other]))
 }
+
+@Test func spokenAppNameMatchesDisplaySpacingAndBundleSuffixOnly() {
+    #expect(LiveAppLauncher.nameKey(" Free Fall.app ") == "freefall")
+    #expect(LiveAppLauncher.nameKey("Text Edit") == LiveAppLauncher.nameKey("TextEdit.app"))
+    #expect(LiveAppLauncher.nameKey("Dia Beta") != LiveAppLauncher.nameKey("Dia"))
+    #expect(LiveAppLauncher.nameKey("a/b") != LiveAppLauncher.nameKey("ab"))
+}

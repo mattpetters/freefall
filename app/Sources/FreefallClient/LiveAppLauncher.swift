@@ -10,7 +10,15 @@ enum LiveAppLauncher {
         return target.lowercased() == bundle.lowercased() || target.lowercased() == name.lowercased()
     }
 
+    static func nameKey(_ value: String) -> String {
+        let lower = value.trimmingCharacters(in: .whitespaces).lowercased()
+        let stem = lower.hasSuffix(".app") ? String(lower.dropLast(4)) : lower
+        return stem.filter { !$0.isWhitespace }
+    }
+
     static func resolve(_ name: String, target: String?) -> (URL, String, AXNode?)? {
+        let key = nameKey(name)
+        guard !key.isEmpty else { return nil }
         func match(_ url: URL, item: AXNode? = nil) -> (URL, String, AXNode?)? {
             guard url.isFileURL, url.pathExtension == "app",
                   let id = Bundle(url: url)?.bundleIdentifier,
@@ -26,13 +34,23 @@ enum LiveAppLauncher {
                 }
             }
         }
+        if let app = Apps.find(name), app.activationPolicy == .regular,
+           let url = app.bundleURL, let hit = match(url) { return hit }
+        var candidates = Set<URL>()
         for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities",
                     NSHomeDirectory() + "/Applications"] {
             let root = URL(fileURLWithPath: dir)
-            let apps = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+            let apps = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.localizedNameKey])) ?? []
             if let url = apps.first(where: { $0.lastPathComponent.caseInsensitiveCompare(name + ".app") == .orderedSame }),
                let hit = match(url) { return hit }
+            for url in apps where url.pathExtension == "app" {
+                let title = (try? url.resourceValues(forKeys: [.localizedNameKey]))?.localizedName
+                if nameKey(url.lastPathComponent) == key || title.map(nameKey) == key {
+                    candidates.insert(url)
+                }
+            }
         }
-        return nil
+        guard candidates.count == 1, let url = candidates.first else { return nil }
+        return match(url)
     }
 }

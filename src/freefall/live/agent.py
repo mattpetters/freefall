@@ -650,7 +650,10 @@ class LiveAgent:
         p = answers[0].probability if answers else None
         if p is None:
             return {"ok": False, "error": "no answer"}
-        return {"ok": True, "answer": "yes" if p >= 0.5 else "no", "probability": round(p, 2)}
+        answer = "yes" if p >= 0.5 else "no"
+        if self.in_local_desktop:
+            print(f"Live check frame={frame.seq} answer={answer} p={p}", file=sys.stderr, flush=True)
+        return {"ok": True, "answer": answer, "probability": round(p, 2)}
 
     async def tool_draw(self, marks: list[dict] | dict = ()) -> dict:
         """Annotate the screen. Drawing only: nothing is clicked or typed."""
