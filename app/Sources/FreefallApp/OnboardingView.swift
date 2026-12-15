@@ -17,7 +17,7 @@ struct OnboardingView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            art.frame(height: page == .sayHi ? 260 : page == .model ? 160 : 200).clipped()
+            art.frame(height: page == .sayHi ? 260 : page == .model ? 130 : 200).clipped()
             VStack(alignment: .leading, spacing: 0) {
                 progress.padding(.bottom, 14)
                 content
@@ -138,14 +138,14 @@ struct OnboardingView: View {
     // MARK: - Pick a model
 
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider) }
-    var hasKey: Bool { chosen.keyAccount.map { KeychainStore.has(account: $0) } ?? true }
+    var hasKey: Bool { chosen.isServer || chosen.keyAccount.map { KeychainStore.has(account: $0) } ?? true }
 
     @ViewBuilder var modelPicker: some View {
         let _ = keySaved  // re-read the Keychain after Save
         HStack(spacing: 8) {
             Picker("", selection: Binding(get: { chosen.name }, set: { name in
-                state.provider = name
-                state.model = BrainLaunch.provider(named: name).defaultModel
+                state.pick(provider: name)
+                state.refreshModels()
                 keyDraft = ""
             })) {
                 ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
@@ -156,7 +156,9 @@ struct OnboardingView: View {
                 .accessibilityLabel("Model")
         }
         .padding(.bottom, 8)
-        if let account = chosen.keyAccount {
+        if chosen.isServer {
+            ServerFields(state: state).id(chosen.name).padding(.bottom, 8)
+        } else if let account = chosen.keyAccount {
             HStack(spacing: 8) {
                 if hasKey && keyDraft.isEmpty {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(P.landed).font(.system(size: 12))
@@ -247,7 +249,7 @@ struct OnboardingView: View {
                         Chip(name: "Local", x: 0, y: -56)]
 
     func providerChip(_ name: String, x: CGFloat, y: CGFloat) -> some View {
-        let on = name == chosen.name
+        let on = name == chosen.name || (name == "Local" && chosen.isServer)
         return Text(name).font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.black.opacity(0.75))
             .padding(.horizontal, 12).frame(height: 28)
             .background(Capsule().fill(Color.white.opacity(on ? 1 : 0.7)))

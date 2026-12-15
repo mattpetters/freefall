@@ -27,6 +27,8 @@ MODES = {"dry-run", "background", "drive"}
 def plain_error(error):
     """One sentence for the app. Never echoes provider text, which may quote the request."""
     e = error or ""
+    if "text-only" in e or "image input is not supported" in e:
+        return "This model cannot see images, pick another"
     if "Timeout" in e:
         return "The model took too long to answer"
     if "Connect" in e:

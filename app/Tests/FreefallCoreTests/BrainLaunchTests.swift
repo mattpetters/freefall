@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import FreefallCore
 
@@ -8,8 +9,22 @@ import Testing
         #expect(BrainLaunch.spec(provider: "Local", model: "llava") == "ollama:llava")
         #expect(BrainLaunch.spec(provider: "Demo", model: "") == "fake:demo")
         #expect(BrainLaunch.spec(provider: "openai", model: "gpt-6-luna") == "openai:gpt-6-luna")
-        #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"])
+        #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+                                              "ATOMIC_API_KEY", "OMLX_API_KEY", "LMSTUDIO_API_KEY", "FREEFALL_CUSTOM_API_KEY"])
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
+    }
+
+    @Test func localServers() {
+        #expect(BrainLaunch.spec(provider: "Atomic Chat", model: "a/b") == "atomic:a/b")
+        #expect(BrainLaunch.spec(provider: "oMLX", model: "m") == "omlx:m")
+        #expect(BrainLaunch.provider(named: "Local").isServer)  // never a hosted provider
+        #expect(BrainLaunch.baseURLVariable(BrainLaunch.provider(named: "LM Studio")) == "FREEFALL_LMSTUDIO_BASE_URL")
+        #expect(BrainLaunch.normalizedBaseURL(" 127.0.0.1:1337 ") == "http://127.0.0.1:1337/v1")
+        #expect(BrainLaunch.normalizedBaseURL("http://mac.local:8000/v1/") == "http://mac.local:8000/v1")
+        #expect(BrainLaunch.normalizedBaseURL("ftp://x") == nil)
+        #expect(BrainLaunch.normalizedBaseURL("") == nil)
+        #expect(BrainLaunch.modelIDs(Data(#"{"data":[{"id":"a"},{"id":"b"}]}"#.utf8)) == ["a", "b"])
+        #expect(BrainLaunch.modelIDs(Data("no".utf8)).isEmpty)
     }
 
     @Test func demoModelAlwaysGetsADryRun() {

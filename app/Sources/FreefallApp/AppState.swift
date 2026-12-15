@@ -92,7 +92,8 @@ final class AppState: ObservableObject {
         let d = UserDefaults.standard
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
         brainURL = d.string(forKey: "brainURL") ?? Freefall.defaultBrainURL
-        provider = d.string(forKey: "provider") ?? "OpenAI"
+        let saved = d.string(forKey: "provider") ?? "OpenAI"
+        provider = saved == "Local" ? "Ollama" : saved
         model = d.string(forKey: "model") ?? "gpt-6-luna"
         driveConsent = d.bool(forKey: "driveConsent")
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
@@ -120,13 +121,65 @@ final class AppState: ObservableObject {
         for account in BrainLaunch.keyAccounts {
             if let v = KeychainStore.read(account: account) { out[account] = v }
         }
+        // Where the picked server is (not a secret, same route to the brain).
+        let p = BrainLaunch.provider(named: provider)
+        if p.isServer { out[BrainLaunch.baseURLVariable(p)] = serverURL(p) }
         return out
+    }
+
+    // MARK: - Your own model servers
+
+    @Published var serverModels: [String] = []
+    @Published var serverNote: String?
+
+    func serverURL(_ p: BrainLaunch.Provider) -> String { defaults.string(forKey: "server.\(p.vendor)") ?? p.baseURL ?? "" }
+
+    /// False when the text is not an address; the old one stays.
+    func setServerURL(_ raw: String, for p: BrainLaunch.Provider) -> Bool {
+        guard let u = BrainLaunch.normalizedBaseURL(raw) else { return false }
+        defaults.set(u, forKey: "server.\(p.vendor)")
+        objectWillChange.send()
+        return true
+    }
+
+    func pick(provider name: String) {
+        provider = name
+        model = BrainLaunch.provider(named: name).defaultModel
+        serverModels = []
+        serverNote = nil
+    }
+
+    /// Ask the server which models it has; picks the first when none is chosen.
+    func refreshModels(restart: Bool = true) {
+        let p = BrainLaunch.provider(named: provider)
+        guard p.isServer, let url = URL(string: serverURL(p) + "/models") else { return }
+        serverNote = "Looking for models"
+        var req = URLRequest(url: url, timeoutInterval: 5)
+        if let a = p.keyAccount, let k = KeychainStore.read(account: a) { req.setValue("Bearer \(k)", forHTTPHeaderField: "Authorization") }
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            let code = (resp as? HTTPURLResponse)?.statusCode
+            let ids = data.map(BrainLaunch.modelIDs) ?? []
+            DispatchQueue.main.async {
+                guard let self, self.provider == p.name else { return }
+                self.serverModels = code == 200 ? ids : []
+                switch code {
+                case nil: self.serverNote = "\(p.name) is not answering at \(self.serverURL(p))"
+                case 200: self.serverNote = ids.isEmpty ? "No model loaded in \(p.name)" : nil
+                case 401, 403: self.serverNote = "\(p.name) needs a key"
+                default: self.serverNote = "\(p.name) answered with an error (\(code!))"
+                }
+                if self.model.isEmpty, let first = ids.first {
+                    self.model = first
+                    if restart { self.brainSettingsChanged() }
+                }
+            }
+        }.resume()
     }
 
     /// Plain-words check before a real run: does the picked provider have a key?
     var missingKey: String? {
         let p = BrainLaunch.provider(named: provider)
-        guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
+        guard !p.isServer, let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 

@@ -56,7 +56,7 @@ def _vendor_has_key(cfg: Config, spec: str) -> bool:
         return cfg.api_key("typesafe") is not None
     if vendor == "structured":
         return _vendor_has_key(cfg, rest)
-    if vendor in {"ollama", "lmstudio", "vllm", "openai-compatible"}:
+    if vendor in {"atomic", "omlx", "custom", "ollama", "lmstudio", "vllm", "openai-compatible"}:
         return True
     key_vendor = {
         "claude": "anthropic", "google": "gemini", "gemini-live": "gemini", "gemini-computer-use": "gemini",
@@ -116,7 +116,7 @@ async def _local_servers(cfg: Config) -> list[tuple[str, str]]:
 
     out = []
     async with httpx.AsyncClient(timeout=0.5) as c:
-        for vendor in ("ollama", "lmstudio", "vllm"):
+        for vendor in ("atomic", "omlx", "lmstudio", "ollama", "vllm", "custom"):
             url = cfg.base_url(vendor)
             try:
                 r = await c.get(f"{url}/models")

@@ -11,6 +11,9 @@ public enum BrainLaunch {
         public let keyAccount: String?  // Keychain account = env var name
         public let defaultModel: String
         public let keyHint: String  // where to get a key, plain words
+        /// OpenAI-compatible server of your own: its default address. nil = hosted.
+        public var baseURL: String? = nil
+        public var isServer: Bool { baseURL != nil }
         /// Replays a fixed script without looking at the screen: dry run only.
         public var scripted: Bool { vendor == "fake" }
     }
@@ -32,8 +35,16 @@ public enum BrainLaunch {
                  defaultModel: "claude-haiku-5-5", keyHint: "console.anthropic.com/settings/keys"),
         Provider(name: "Gemini", vendor: "gemini", keyAccount: "GEMINI_API_KEY",
                  defaultModel: "gemini-3.1-flash-lite", keyHint: "aistudio.google.com/apikey"),
-        Provider(name: "Local", vendor: "ollama", keyAccount: nil,
-                 defaultModel: "qwen2.5vl:7b", keyHint: "Runs on this Mac with Ollama, no key needed"),
+        Provider(name: "Atomic Chat", vendor: "atomic", keyAccount: "ATOMIC_API_KEY", defaultModel: "",
+                 keyHint: "Load a vision model in Atomic Chat first", baseURL: "http://127.0.0.1:1337/v1"),
+        Provider(name: "oMLX", vendor: "omlx", keyAccount: "OMLX_API_KEY", defaultModel: "",
+                 keyHint: "Start the oMLX server first", baseURL: "http://127.0.0.1:8000/v1"),
+        Provider(name: "LM Studio", vendor: "lmstudio", keyAccount: "LMSTUDIO_API_KEY", defaultModel: "",
+                 keyHint: "Start the server in LM Studio first", baseURL: "http://127.0.0.1:1234/v1"),
+        Provider(name: "Ollama", vendor: "ollama", keyAccount: nil, defaultModel: "",
+                 keyHint: "Pull a vision model in Ollama first", baseURL: "http://127.0.0.1:11434/v1"),
+        Provider(name: "Custom server", vendor: "custom", keyAccount: "FREEFALL_CUSTOM_API_KEY", defaultModel: "",
+                 keyHint: "Any server with /v1/chat/completions", baseURL: "http://127.0.0.1:8080/v1"),
         Provider(name: "Demo", vendor: "fake", keyAccount: nil,
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]
@@ -42,7 +53,9 @@ public enum BrainLaunch {
     public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) }
 
     public static func provider(named name: String) -> Provider {
-        providers.first { $0.name.lowercased() == name.lowercased() } ?? providers[0]
+        // "Local" is what older versions stored; it must never fall through to a hosted provider.
+        let n = name.lowercased() == "local" ? "ollama" : name.lowercased()
+        return providers.first { $0.name.lowercased() == n } ?? providers[0]
     }
 
     /// "OpenRouter" + "google/gemini-3.1-flash-lite" -> "openrouter:google/gemini-3.1-flash-lite".
@@ -50,6 +63,27 @@ public enum BrainLaunch {
         let p = provider(named: name)
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
         return "\(p.vendor):\(m.isEmpty ? p.defaultModel : m)"
+    }
+
+    /// "127.0.0.1:1337" or "http://host:1337/" -> "http://host:1337/v1". nil = not an address.
+    public static func normalizedBaseURL(_ raw: String) -> String? {
+        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return nil }
+        if !t.contains("://") { t = "http://" + t }
+        while t.hasSuffix("/") { t.removeLast() }
+        if t.hasSuffix("/chat/completions") { t.removeLast("/chat/completions".count) }
+        guard let u = URL(string: t), ["http", "https"].contains(u.scheme?.lowercased() ?? ""), u.host?.isEmpty == false,
+              u.user == nil, u.password == nil else { return nil }
+        return u.path.isEmpty ? t + "/v1" : t
+    }
+
+    /// Environment variable that tells the brain where a server is.
+    public static func baseURLVariable(_ p: Provider) -> String { "FREEFALL_\(p.vendor.uppercased())_BASE_URL" }
+
+    /// Model ids from a `/v1/models` reply.
+    public static func modelIDs(_ data: Data) -> [String] {
+        struct Reply: Decodable { struct Model: Decodable { var id: String }; var data: [Model] }
+        return (try? JSONDecoder().decode(Reply.self, from: data))?.data.map(\.id) ?? []
     }
 
     /// Host and port when the brain URL points at this Mac (the only case the app starts a brain).
