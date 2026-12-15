@@ -12,7 +12,10 @@
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
 </p>
 
-<p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
+<p align="center"><b>Work in progress.</b> A personal fork of <a href="https://github.com/walidboulanouar/freefall">Freefall</a> that is moving to a fully local model stack. Talk, it clicks.</p>
+
+> [!WARNING]
+> **Work in progress.** This fork changes often and has no releases. Parts of this README describe the original project and may not match this fork. See [Status of this fork](#status-of-this-fork).
 
 <p align="center">
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
@@ -20,12 +23,40 @@
 
 Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
+## Status of this fork
+
+This repository is a fork of [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall). Work here does not go back to the original project. Last updated 2026-12-15.
+
+**Direction.** The fork is moving to a local model stack: Parakeet for speech recognition, a local Qwen planner and a local decision model. New Live mode work targets that stack, with no silent fallback to a cloud service. The cloud provider profiles remain in the code and still work as before.
+
+**In the code now** (branch `codex/live-perception`, not yet on `main`):
+
+- Live mode on local servers: speech segmentation, transcription and intent routing run separately from planning.
+- Live mode looks at the screen before each action and checks the requested outcome after it.
+- Provider profiles with separate Keychain accounts, and a selectable Live connection per provider.
+- Clearer failures: an unreachable model server is named instead of asking you to rephrase.
+
+**In progress** (not finished, not measured):
+
+- Faster spoken commands: partial transcripts while you speak, and a shorter end-of-speech wait for complete commands.
+- Stop on correction: saying "stop" or taking over pauses dispatch and cancels queued actions.
+- Time-aligned marks: "mark that" refers to what was on screen when you said it, not when the model answers.
+- Local targeting for simple commands (scroll, mark, a unique visible label) without a planner call.
+- A benchmark harness with seeded scenarios, so each change is compared with a recorded baseline.
+
+**Planned experiments** (not built yet, off by default when they land, may be removed):
+
+- Application audio as a separate input for sound cues. Words in played audio can never authorize an action.
+- A local audiovisual observer model that reports what it sees and hears. It has no tools and cannot act.
+
+No latency or accuracy numbers are published yet. The numbers elsewhere in this README were not measured again on this fork.
+
 ## Try it in 60 seconds
 
 You need macOS 14 or later, the Command Line Tools (`xcode-select --install`, no Xcode) and Python 3.11+ or [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone https://github.com/walidboulanouar/freefall && cd freefall
+git clone https://github.com/mattpetters/freefall && cd freefall
 make app                      # Python brain in .venv + Freefall.app, one command
 open app/build/Freefall.app
 ```
