@@ -18,6 +18,8 @@ import sys
 from time import perf_counter
 from typing import Any, AsyncIterator, Sequence
 
+import httpx
+
 from ..audio.stt import make_stt
 from ..providers.openai_compatible import planner_options
 from ..audio.vad import EnergyVAD
@@ -295,6 +297,11 @@ class LocalLiveBackend:
                 if generation == self.generation:
                     print("Live intent timeout after retry", file=sys.stderr, flush=True)
                     await self.q.put(LiveEvent("notice", text="The local model timed out. Please try again."))
+            except httpx.ConnectError:
+                if generation == self.generation:
+                    vendor, model = self.router or (self.vendor, self.model)
+                    print(f"Live intent unavailable vendor={vendor} error=ConnectError", file=sys.stderr, flush=True)
+                    self.disarm(f"Cannot reach {model}. Check the intent model server, then try again.")
             except Exception as exc:
                 print(f"Live intent skipped: {type(exc).__name__}", file=sys.stderr, flush=True)
                 self.disarm("I couldn't verify that request. Please rephrase.")
@@ -388,7 +395,9 @@ class LocalLiveBackend:
         except Exception as exc:
             print(f"Live planner failed vendor={self.vendor} error={type(exc).__name__}", file=sys.stderr, flush=True)
             await self.q.put(LiveEvent("error", text=f"{type(exc).__name__}: {exc}"[:200]))
-            await self.q.put(LiveEvent("transcript_out", text="The selected planner did not answer."))
+            message = (f"Cannot reach {self.model}. Check the planner server, then try again."
+                       if isinstance(exc, httpx.ConnectError) else "The selected planner did not answer.")
+            await self.q.put(LiveEvent("transcript_out", text=message))
             await self.q.put(LiveEvent("turn_complete"))
 
     async def _call(self, c: dict) -> dict:

@@ -929,3 +929,32 @@ def test_live_planner_uses_newest_filtered_frame_during_pacing_gap():
         await b.close()
 
     asyncio.run(run())
+
+
+def test_offline_router_names_failed_service_and_never_replays_command(monkeypatch):
+    import httpx
+    from freefall.audio.stt import FakeSTT
+    from freefall.live import cues
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT("Open Calendar"))
+        b.cues_enabled = True
+        calls = []
+
+        async def route(*args):
+            calls.append(1)
+            if len(calls) == 1:
+                raise httpx.ConnectError("unreachable")
+            return {"kind": "now", "app": "Calendar"}
+
+        monkeypatch.setattr(cues, "route", route)
+        await b._heard(bytes(96000))
+        notice = b.q.get_nowait()
+        assert notice.kind == "notice" and "Cannot reach qwen4" in notice.text
+        assert len(calls) == 1 and b.q.empty() and b.turn is None
+        await b._heard(bytes(96000))
+        assert b.q.get_nowait().kind == "transcript_in" and b.q.empty()
+        await b.close()
+
+    asyncio.run(run())
