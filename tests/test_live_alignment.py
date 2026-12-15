@@ -33,6 +33,7 @@ def test_jitter_and_a_late_frame_map_to_capture_time():
     got = m.to_session(late)
     assert abs(got.us - 5 * S) <= 10 * MS and got.basis is c.Basis.CLIENT
     h = header("s", c.Source.SCREEN, 9, got, 5 * S + 350 * MS)
+    assert got.uncertainty_us <= 400 * MS  # the delay could also have been a paused clock
     assert h.span.start_us == got.us and h.received_us == 5 * S + 350 * MS
 
 
@@ -83,6 +84,35 @@ def test_a_draining_backlog_is_not_a_clock_step():
     feed(m, [7 * S + 250 * MS])
     assert m.epoch == 0
     assert abs(m.to_session(raw(5 * S + 7 * S)).us - 5 * S) <= 10 * MS
+
+
+@pytest.mark.parametrize("pause", [100 * MS, 300 * MS, 900 * MS])
+def test_a_small_clock_pause_widens_the_uncertainty(pause):
+    m = OffsetMapper()
+    feed(m, range(0, 5 * S, 250 * MS), offset=100 * S)
+    for t in range(6 * S, 45 * S, 250 * MS):
+        (stamp, true), = feed(m, [t], offset=100 * S - pause)
+        got = m.to_session(stamp)
+        assert abs(got.us - true) <= got.uncertainty_us  # from the first stamp on
+    assert abs(got.us - true) <= 10 * MS and got.uncertainty_us < 60 * MS  # and recovers
+
+
+def test_random_pauses_and_delays_never_leave_the_uncertainty():
+    rng, mapped = random.Random(5), 0
+    for _ in range(40):
+        m, behind, arrived = OffsetMapper(base_uncertainty_us=10 * MS, warmup_uncertainty_us=0), 0, 0
+        for t in range(0, 60 * S, 100 * MS):
+            if rng.random() < 0.01:
+                behind += rng.randrange(1 * MS, 2 * S)
+            delay = rng.randrange(1 * MS, 9 * MS) if t < S or rng.random() < 0.8 else rng.randrange(0, 1500 * MS)
+            arrived = max(arrived, t + delay)  # one connection delivers in order
+            stamp = raw(200 * S + t - behind)
+            m.observe(stamp, arrived)
+            got = m.to_session(stamp)
+            if isinstance(got, c.Mapped):
+                mapped += 1
+                assert abs(got.us - t) <= got.uncertainty_us
+    assert mapped > 12_000
 
 
 # ---------------------------------------------------------------------- audio
@@ -165,3 +195,43 @@ def test_one_skipped_playback_number_reports_and_reanchors_a_short_hole(hole):
     assert ref.first_sample == 0 and ref.header.span.start_us == start
     ref, = a.place(13, N, at(start + CHUNK), 3 * S)  # and stays on the new anchor
     assert ref.first_sample == N and ref.header.span.start_us == start + CHUNK
+
+
+@pytest.mark.parametrize("chunk", [5 * MS, 20 * MS, 100 * MS])
+@pytest.mark.parametrize("stall", [150 * MS, 300 * MS, 600 * MS, 3 * S])
+def test_a_stalled_sender_keeps_the_counted_time(stall, chunk):
+    """Chunks held back and then sent together all carry the late send time."""
+    a, samples, last = AudioAligner("s", c.Source.MIC), 24 * chunk // MS, None
+    for i in range(1, 8 * S // chunk):
+        end = S + i * chunk
+        sent = max(end, 4 * S + stall) if end > 4 * S else end
+        ref, = a.place(i, samples, at(sent), sent)  # and no Loss
+        assert abs(ref.header.span.end_us - end) <= min(10 * MS, ref.header.uncertainty_us)
+        assert last is None or ref.header.span.start_us >= last - MS
+        last = ref.header.span.end_us
+    assert ref.header.uncertainty_us < 10 * MS  # back to normal once the backlog is gone
+
+
+@pytest.mark.parametrize("hole", [30 * MS, 150 * MS, 199 * MS, 350 * MS])
+@pytest.mark.parametrize("chunk", [20 * MS, 100 * MS])
+def test_unannounced_lost_samples_stay_inside_the_uncertainty(hole, chunk):
+    a, samples, losses = AudioAligner("s", c.Source.MIC), 24 * chunk // MS, []
+    for i in range(1, 45 * S // chunk):
+        end = i * chunk + (hole if i * chunk > 2 * S else 0)
+        for e in a.place(i, samples, at(end), end):
+            if isinstance(e, c.Loss):
+                losses.append(e.span)
+            else:
+                assert abs(e.header.span.end_us - end) <= e.header.uncertainty_us
+                last = e.header
+    assert losses == ([c.Span(start_us=2 * S, end_us=2 * S + hole)] if hole > 200 * MS else [])
+    assert abs(last.span.end_us - end) <= 10 * MS and last.uncertainty_us < 15 * MS  # recovers
+
+
+def test_a_chunk_without_a_stamp_keeps_the_doubt_of_the_last_one():
+    a = AudioAligner("s", c.Source.MIC)
+    for i in range(1, 11):
+        a.place(i, N, at(i * CHUNK), i * CHUNK)
+    a.place(11, N, at(11 * CHUNK + 150 * MS), 2 * S)
+    ref, = a.place(12, N, c.Abstention(reason=c.Reason.UNMAPPED_CLOCK), 2 * S)
+    assert ref.header.uncertainty_us >= 150 * MS
