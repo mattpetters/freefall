@@ -32,8 +32,14 @@ public final class BuddyModel: ObservableObject {
         /// Characters visible at `time` (type-on 22 ms per char, capped 0.9 s).
         public func visible(at time: Double) -> Int {
             guard style == .say else { return text.count }
-            let per = min(0.022, 0.9 / Double(max(1, text.count)))
-            return min(text.count, Int((time - start) / per))
+            // A timeline tick may predate a newly published bubble. Bound
+            // elapsed time before converting to Int or calling String.prefix.
+            let elapsed = time - start
+            guard elapsed > 0 else { return 0 }
+            let count = text.count
+            guard elapsed < 0.9 else { return count }
+            let per = min(0.022, 0.9 / Double(max(1, count)))
+            return min(count, Int(elapsed / per))
         }
         public func expired(at time: Double) -> Bool {
             guard style == .say else { return false }

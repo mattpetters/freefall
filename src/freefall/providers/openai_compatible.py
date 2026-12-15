@@ -92,7 +92,18 @@ class OpenAICompatibleProvider:
         self.timing.mark_done()
 
 
+def planner_options(vendor: str, config) -> dict:
+    # Do not forward local llama.cpp template settings to hosted APIs.
+    if vendor == "deepseek":
+        if not config.api_key(vendor):
+            raise ProviderError("no DeepSeek API key")
+        return {"thinking": {"type": "disabled"}}
+    if vendor == "profile":
+        return {}
+    return dict(getattr(config, "extra_body", None) or {})
+
+
 def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompatibleProvider:
     key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
     return OpenAICompatibleProvider(model, config.api_key(key_vendor), config.base_url(vendor), vendor=vendor,
-                                    extra_body=getattr(config, "extra_body", None))
+                                    extra_body=planner_options(vendor, config))

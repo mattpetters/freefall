@@ -280,6 +280,29 @@ public final class Executor {
         var node: AXNode? = hit
         for _ in 0..<4 {
             guard let n = node else { break }
+            // Dia exposes web links without AXPress and ignores PID mouse clicks.
+            // Use Return only after reading focus back from the intended link.
+            if n.role == "AXLink", !n.actions.contains(kAXPressAction), held.isEmpty,
+               let pid = lastPID, pid == n.pid,
+               NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "company.thebrowser.dia",
+               n.set(kAXFocusedAttribute, kCFBooleanTrue) {
+                for _ in 0..<10 {
+                    if (n.attr(kAXFocusedAttribute) as? Bool) == true {
+                        var state = HeldState()
+                        let t = clock.now()
+                        do {
+                            let keys = try EventPlanner.plan(.press(keys: ["return"]), mapping: nil, held: &state)
+                            try postAll(keys, to: .process(pid))
+                            return ExecOutcome(ok: true, via: "ax-link-return", postedAt: t,
+                                               observed: n.summary, planned: keys, cursor: cursor)
+                        } catch {
+                            return ExecOutcome(ok: false, error: "\(error)", via: "ax-link-return")
+                        }
+                    }
+                    usleep(10_000)
+                }
+                return ExecOutcome(ok: false, error: "link_focus_failed", via: "ax-link-return")
+            }
             if n.isText {
                 let t = clock.now()
                 guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }

@@ -9,6 +9,11 @@ enum Connect {
     static var overlay: OverlayController?
 
     static func run(_ args: Args) {
+        if args.flags.contains("live-stdin") {
+            guard args.flags.contains("live"), args.mode() == .dryRun else {
+                fail("--live-stdin requires --live in dry-run mode")
+            }
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         var cfg = SessionConfig()
@@ -68,6 +73,21 @@ enum Connect {
         s.events.commandDone = { c, out in
             let obs = out.observed.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
             log("cmd \(c.cmd_id) \(out.ok ? "ok" : "FAIL") \(c.line)  via=\(out.via)\(out.error.map { " error=\($0)" } ?? "") \(obs)")
+        }
+        // Reproducible Live tests: pipe real-time 24 kHz mono PCM16 through
+        // the same sender and classifier as the app microphone.
+        if args.flags.contains("live-stdin") {
+            log("Audio replay · dry-run only · desktop input disabled")
+            var seq: UInt32 = 0
+            FileHandle.standardInput.readabilityHandler = { handle in
+                let bytes = handle.availableData
+                if bytes.isEmpty { handle.readabilityHandler = nil; return }
+                DispatchQueue.main.async {
+                    guard s.live != nil else { return }
+                    seq &+= 1
+                    s.sendAudio(bytes, seq: seq)
+                }
+            }
         }
         session = s
         s.start()

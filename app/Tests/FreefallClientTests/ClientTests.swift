@@ -512,6 +512,10 @@ import Testing
 
     @Test func bubbleTypesOnThenFades() {
         let b = BuddyModel.Bubble(text: "Found Jev. One result.", style: .say, start: 0)
+        #expect(b.text.prefix(b.visible(at: -0.1)).isEmpty)
+        #expect(b.visible(at: 0) == 0)
+        #expect(b.visible(at: .nan) == 0)
+        #expect(b.visible(at: .infinity) == b.text.count)
         #expect(b.visible(at: 0.1) < b.text.count)
         #expect(b.visible(at: 1.0) == b.text.count)
         #expect(b.opacity(at: 1.0) == 1)
@@ -524,4 +528,56 @@ import Testing
         // character keys resolve through the live layout to some code that types them
         if let a = KeyboardLayout.shared.resolve("a") { #expect(a < 128) }
     }
+
+    @Test func keyboardLayoutBuildsCharacterKeysOffTheMainThread() async {
+        // Executor resolves keys on its own queue. Carbon's input-source calls
+        // assert the main thread and kill the app when called from there.
+        let layout = KeyboardLayout()
+        let code = await withCheckedContinuation { (cont: CheckedContinuation<UInt16?, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: layout.resolve("a"))
+            }
+        }
+        #expect(code != nil && code! < 128)
+    }
+}
+
+@Test func liveAppLaunchRespectsTarget() {
+    let dia = "company.thebrowser.dia"
+    #expect(LiveAppLauncher.allowed("Dia", bundle: dia, target: dia))
+    #expect(LiveAppLauncher.allowed("Dia", bundle: dia, target: "dia"))
+    #expect(LiveAppLauncher.allowed("Music", bundle: "com.apple.Music", target: nil))
+    #expect(!LiveAppLauncher.allowed("Music", bundle: "com.apple.Music", target: dia))
+    #expect(!LiveAppLauncher.allowed("/tmp/Dia", bundle: dia, target: nil))
+    #expect(!LiveAppLauncher.allowed("https://example.org", bundle: dia, target: nil))
+}
+
+@Test func browserNavigationRejectsChatAndPageTextFields() {
+    let dia = "company.thebrowser.dia"
+    #expect(InputFocus.addressField(bundle: dia, identifier: "commandBarTextField", label: ""))
+    #expect(InputFocus.addressField(bundle: dia, identifier: "navigationBarAssistantBarTextField", label: ""))
+    #expect(!InputFocus.addressField(bundle: dia, identifier: "message", label: "Address bar"))
+    #expect(!InputFocus.addressField(bundle: "com.openai.chat", identifier: "commandBarTextField", label: ""))
+    #expect(!InputFocus().permits(.type(text: "https://youtube.com"), executor: Executor(mode: .dryRun)))
+}
+
+@Test func foregroundProofRequiresSameVisibleWindowOnCapturedDisplay() {
+    let display = CGRect(x: 0, y: 0, width: 1200, height: 900)
+    let window = CGRect(x: 20, y: 80, width: 800, height: 600)
+    func verified(_ pid: pid_t, _ rect: CGRect, _ visible: [CGRect]) -> Bool {
+        ClientSession.visibleFocus(expected: 42, focused: pid, window: rect, display: display, visible: visible)
+    }
+    #expect(verified(42, window, [window]))
+    #expect(!verified(43, window, [window]))
+    #expect(!verified(42, window, []))
+    #expect(!verified(42, window, [window.offsetBy(dx: 500, dy: 0)]))
+    let other = window.offsetBy(dx: 1200, dy: 0)
+    #expect(!verified(42, other, [other]))
+}
+
+@Test func spokenAppNameMatchesDisplaySpacingAndBundleSuffixOnly() {
+    #expect(LiveAppLauncher.nameKey(" Free Fall.app ") == "freefall")
+    #expect(LiveAppLauncher.nameKey("Text Edit") == LiveAppLauncher.nameKey("TextEdit.app"))
+    #expect(LiveAppLauncher.nameKey("Dia Beta") != LiveAppLauncher.nameKey("Dia"))
+    #expect(LiveAppLauncher.nameKey("a/b") != LiveAppLauncher.nameKey("ab"))
 }

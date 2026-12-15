@@ -3,6 +3,22 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct LiveProtocolTests {
+    @Test func recoveryCancelsStaleRetriesAndBoundsFailures() throws {
+        var recovery = LiveRecovery()
+        let initial = recovery.next()
+        let first = try #require(initial)
+        #expect(recovery.current(first.revision))
+        recovery.invalidate()
+        #expect(!recovery.current(first.revision))
+        #expect(recovery.next()?.delay == 1)
+        let finalRetry = recovery.next()
+        let last = try #require(finalRetry)
+        #expect(recovery.next() == nil)
+        recovery.reset()
+        #expect(!recovery.current(last.revision))
+        #expect(recovery.next()?.delay == 0.5)
+    }
+
     func envelope(_ json: String) throws -> Envelope { try Envelope.decode(json) }
 
     @Test func liveEventsDecodeFromTheBrain() throws {
@@ -60,7 +76,7 @@ import Testing
 
     @Test func sessionCreateAdvertisesLiveCapabilities() throws {
         let c = SessionCreate(displays: [], mode: .background, inputBackend: "pid-events")
-        #expect(c.capabilities == ["ax.query", "ax.elements", "live", "voice.out"])
+        #expect(c.capabilities == ["ax.query", "ax.elements", "live", "voice.out", "sound.cues", "live.focus", "live.window", "live.refreshCapture", "live.bindFrame"])
     }
 
     @Test func voiceFramesRoundTrip() throws {

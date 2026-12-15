@@ -461,3 +461,618 @@ def test_local_live_does_not_redraw_marks_it_cannot_see():
 
     assert asyncio.run(asyncio.wait_for(run(), 5)).count("tool_call") == 1
     assert len(asked) == 2
+
+
+def test_local_targeted_live_refreshes_screen_and_stops_on_missing_ack():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.agent import LiveAgent
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        s, _ = local_session()
+        s.mode, s.target_app = "background", "company.thebrowser.dia"
+        backend = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""))
+        agent = LiveAgent(s, backend, None, None)
+        calls = []
+
+        async def dispatch(lines):
+            calls.extend(lines)
+            if len(calls) == 1:
+                s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now() + 1))
+                return ['press cmd+t (ok)']
+            return []
+
+        s.live_act = dispatch
+        await agent.start()
+        try:
+            assert s.target_app in backend.system
+            assert (await agent.tool_act(["press cmd+t"]))["ok"]
+            assert backend.frame is s.ring.newest()
+            result = await agent.tool_act(["press cmd+l", 'type "music"'])
+            assert not result["ok"] and calls == ["press cmd+t", "press cmd+l"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_local_dia_playback_owns_focus_for_one_turn():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.agent import LiveAgent
+    from freefall.live.base import LiveEvent
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        s, _ = local_session()
+        backend = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""))
+        agent = LiveAgent(s, backend, None, None)
+        events = []
+
+        async def emit(kind, **data):
+            if kind in ("live.openApp", "live.restoreFocus"):
+                events.append(kind)
+
+        async def request(key, kind, timeout, **data):
+            assert kind == "live.openApp" and data["name"] == "Dia"
+            events.append(kind)
+            return {"status": "already_front"}
+
+        s.request = request
+        s.emit = emit
+        playback = LiveEvent("transcript_in", text="Play Raspberry Beret in Dia", final=True,
+                             args={"playback": True})
+        s.mode, s.target_app = "drive", None
+        backend.cues_enabled = True
+        turns = []
+        backend._start_turn = turns.append
+        await agent._on_event(playback)
+        assert not events and turns == [playback.text]
+        assert (await agent.tool_open_app("Dia"))["ok"]
+        assert events == ["live.openApp"]
+        assert (await agent.tool_act(["press cmd+tab"]))["done"] == []
+        await agent._on_event(LiveEvent("turn_complete"))
+        await agent._on_event(LiveEvent("turn_complete"))
+        assert events == ["live.openApp", "live.restoreFocus"]
+
+    asyncio.run(run())
+
+
+def test_live_ambient_audio_cannot_interrupt_or_open_apps():
+    from freefall.audio.stt import FakeSTT
+    from freefall.decide.base import Answer
+    from freefall.live.local import LocalLiveBackend
+
+    class Filter:
+        async def decide(self, questions, *, text):
+            assert questions[0].name == "addressed_to_agent"
+            if text == "timeout":
+                raise TimeoutError
+            return [Answer("addressed_to_agent", "predicate", probability=0.94 if text == "Pause the music" else 0.01)]
+
+    async def run():
+        cfg = Config(decider="jev:clef-flash")
+        b = LocalLiveBackend("custom:qwen4", cfg, stt=FakeSTT("Click subscribe on YouTube"))
+        assert b.speech_filter is None
+        cfg.base_urls["typesafe"] = "http://127.0.0.1:8642/v1"
+        b = LocalLiveBackend("custom:qwen4", cfg, stt=FakeSTT("Click subscribe on YouTube"))
+        assert b.speech_filter is not None
+        b.speech_filter = Filter()
+        b.turn = asyncio.create_task(asyncio.sleep(60))
+        turns = []
+        b._start_turn = turns.append
+        await b._heard(bytes(96000))
+        assert b.q.empty() and not turns and not b.turn.cancelling()
+        b.stt = FakeSTT("timeout")
+        await b._heard(bytes(96000))
+        assert b.q.get_nowait().kind == "error" and not turns
+        b.stt = FakeSTT("Pause the music")
+        await b._heard(bytes(96000))
+        assert b.q.get_nowait().kind == "transcript_in" and turns == ["Pause the music"]
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_sound_cues_are_one_shot_and_reject_stale_or_overlapping_windows():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.cues import SoundCue
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""))
+        cue = b.cue = SoundCue("clapping", 2, "Open Calculator", ready=True)
+
+        def sound(label, t, confidence=0.94, token=cue.token):
+            b.sound_event(dict(token=token, label=label, confidence=confidence, time=t))
+
+        sound("clapping", 0, token="expired")
+        sound("clapping", 0, confidence=0.3)
+        sound("finger_snapping", 0)
+        sound("music", 0.2)
+        assert cue.hits == 0
+        sound("clapping", 1)
+        sound("clapping", 1.1)
+        sound("clapping", 1.2)
+        assert cue.hits == 1 and b.q.empty()
+        sound("clapping", 2)
+        sound("clapping", 3)
+        assert b.cue is None
+        assert b.q.get_nowait().kind == "watch_sound"
+        assert b.q.get_nowait().text == "Open Calculator"
+        assert b.q.empty()
+        b.cue = SoundCue("whistling", 1, "Pause", ready=True)
+        b.stop_input()
+        assert b.cue is None
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_live_verification_blocks_wrong_field_low_confidence_and_submit():
+    from freefall.live.agent import LiveAgent
+    from freefall.live.local import LocalLiveBackend
+    from freefall.audio.stt import FakeSTT
+    from freefall.decide.base import Answer
+
+    async def run(status, scores, proof=None):
+        s, _ = local_session()
+        s.mode = "drive"
+        s.capabilities.add("live.focus")
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""))
+        calls = []
+
+        class Visual:
+            async def decide(self, questions, **kwargs):
+                assert kwargs["images"]
+                return [Answer("focus", "predicate", probability=scores.pop(0))]
+
+        async def request(key, kind, timeout, **data):
+            if kind == "live.verifyWindow":
+                assert data["submit"] == "yes"
+                return {"status": proof}
+            assert kind == "live.prepareInput" and data["navigation"] == "yes"
+            return {"status": status}
+
+        async def act(lines):
+            calls.extend(lines)
+            return [lines[0] + " (ok)"]
+
+        s.request, s.live_act = request, act
+        agent = LiveAgent(s, b, None, Visual())
+        if proof:
+            agent.expected_app = "Dia"
+            s.capabilities.add("live.window")
+        async def capture():
+            for _ in range(2):
+                await asyncio.sleep(0.16)
+                s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now()))
+
+        output, _ = await asyncio.gather(
+            agent.tool_act(['type "youtube.com/results?search_query=example"', "press enter"]), capture()
+        )
+        assert not scores
+        assert output["ok"] == (proof == "url_matched")
+        assert output["ok"] or output["terminal"]
+        return calls
+
+    assert len(asyncio.run(run("ready", [0.8187, 0.696], "url_matched"))) == 2
+    assert len(asyncio.run(run("ready", [0.8187, 0.696], "unverified"))) == 1
+    assert asyncio.run(run("address_bar_required", [])) == []
+    assert asyncio.run(run("ready", [0.1])) == []
+    assert asyncio.run(run("ready", [0.95, 0.2])) == ['type "youtube.com/results?search_query=example"']
+
+
+def test_live_disconnect_closes_without_sending_to_closed_socket():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+
+        async def closed_socket(*args, **kwargs):
+            raise AssertionError("sent during teardown")
+
+        s.emit = closed_socket
+        await s.close()
+        assert s.live is None
+
+    asyncio.run(run())
+
+
+def test_borderline_speech_requires_local_intent_review(monkeypatch):
+    from freefall.audio.stt import FakeSTT
+    from freefall.decide.base import Answer
+    from freefall.live import cues
+    from freefall.live.local import LocalLiveBackend
+
+    class Filter:
+        async def decide(self, questions, *, text):
+            return [Answer("addressed_to_agent", "predicate", probability=0.5622)]
+
+    async def run():
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT("Show my calendar"))
+        b.speech_filter = Filter()
+        assert not await b._directed("Show my calendar")
+        b.cues_enabled = True
+        decisions = iter(["ignore", "now"])
+
+        async def route(*args):
+            return {"kind": next(decisions)}
+
+        monkeypatch.setattr(cues, "route", route)
+        await b._heard(bytes(96000))
+        assert b.q.empty() and b.turn is None
+        await b._heard(bytes(96000))
+        assert b.q.get_nowait().kind == "transcript_in"
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_foreground_retry_requires_new_frame_and_verified_label():
+    from freefall.live.agent import LiveAgent
+    from freefall.decide.base import Answer
+
+    async def run(score, proof=None):
+        s, _ = local_session()
+        if proof:
+            s.capabilities.add("live.window")
+        s.capabilities.add("live.focus")
+        s.mode = "drive"
+        views = []
+
+        class Visual:
+            async def decide(self, questions, *, images):
+                views.append(images[0])
+                return [Answer("foreground", "predicate", probability=0.1 if len(views) == 1 else score)]
+
+        async def request(key, kind, timeout, **kwargs):
+            if kind == "live.verifyWindow":
+                return {"status": proof}
+            return {"status": "dock"}
+
+        async def capture():
+            for seq in (1, 2):
+                await asyncio.sleep(0.4)
+                s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now(), seq=seq))
+
+        s.request = request
+        agent = LiveAgent(s, FakeLiveBackend(), None, Visual())
+        result, _ = await asyncio.gather(agent._open_app("Dia", restore=True), capture())
+        assert len(views) == 2 and views[1].seq > views[0].seq
+        assert views[1].width < views[0].width
+        return result["ok"]
+
+    assert asyncio.run(run(0.95))
+    assert not asyncio.run(run(0.3))
+    assert asyncio.run(run(0.7058, "visible_focused"))
+    assert not asyncio.run(run(0.7058, "focus_changed"))
+    assert not asyncio.run(run(0.1, "visible_focused"))
+
+
+def test_terminal_focus_failure_stops_remaining_tools_and_inference():
+    from freefall.live.local import LocalLiveBackend
+    from freefall.audio.stt import FakeSTT
+
+    async def run():
+        calls = []
+
+        async def chat(*args):
+            calls.append("chat")
+            return {"choices": [{"message": {"tool_calls": [{"id": "1"}, {"id": "2"}]}}]}
+
+        async def blocked(call):
+            calls.append(call["id"])
+            return {"ok": False, "terminal": True, "error": "focus lost"}
+
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""), chat=chat)
+        b._call = blocked
+        await b._run_turn()
+        assert calls == ["chat", "1"]
+        assert [b.q.get_nowait().kind for _ in range(3)] == ["usage", "notice", "turn_complete"]
+        assert [m["tool_call_id"] for m in b.history if m["role"] == "tool"] == ["1", "2"]
+
+    asyncio.run(run())
+
+
+def test_push_to_talk_handoff_and_duplicate_end_do_not_submit_stale_audio():
+    async def run():
+        s, _ = local_session()
+        events = []
+
+        async def record(kind, **data):
+            events.append(kind)
+
+        s.emit = record
+        end = json.dumps({"type": "input.audio.end", "data": {}})
+        await s.receive(end)
+        assert events == ["computer.label.updated"]
+        s.audio.extend(b"recording")
+        await s.receive(json.dumps({"type": "input.audio.end", "data": {"cancel": True}}))
+        assert not s.audio and s.transcription is None
+        s.transcription = asyncio.create_task(asyncio.sleep(60))
+        await s.receive(end)
+        assert "error" not in events
+        s.audio.extend(b"overlap")
+        await s.receive(end)
+        assert events[-1] == "error" and not s.audio
+        await s.close()
+
+    asyncio.run(run())
+
+
+def test_stalled_capture_restarts_once_and_never_uses_old_frame():
+    from freefall.live.agent import LiveAgent
+    from freefall.decide.base import Answer
+
+    async def run(recovered):
+        s, _ = local_session()
+        s.capabilities.update({"live.refreshCapture", "live.focus"})
+        requests, inspected = [], []
+
+        async def request(key, kind, timeout, **kwargs):
+            requests.append(kind)
+            return {"status": "dock" if kind == "live.openApp" else "restarting"}
+
+        async def wait(predicate, timeout):
+            if recovered and requests[-1] == "live.refreshCapture":
+                f = s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now() + 0.5))
+                assert predicate(f)
+                return f
+            return None
+
+        class Visual:
+            async def decide(self, questions, *, images):
+                inspected.append(images[0].seq)
+                return [Answer("foreground", "predicate", probability=0.96)]
+
+        s.request, s.ring.wait_for = request, wait
+        agent = LiveAgent(s, FakeLiveBackend(), None, Visual())
+        result = await agent._open_app("Dia", restore=True)
+        assert requests == ["live.openApp", "live.refreshCapture"]
+        assert inspected == ([2] if recovered else [])
+        assert result["ok"] == recovered
+
+    asyncio.run(run(True))
+    asyncio.run(run(False))
+
+
+def test_live_clarification_is_scoped_and_expires():
+    from freefall.live.local import LocalLiveBackend
+    from freefall.audio.stt import FakeSTT
+
+    async def run():
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT("Show me the"))
+        b.cues_enabled = True
+        contexts = []
+        replies = iter([{"kind": "clarify"}, {"kind": "ignore"}, {"kind": "now", "followup": True}])
+
+        async def completion(messages, **options):
+            contexts.append(json.loads(messages[-1]["content"]))
+            return {"choices": [{"message": {"content": json.dumps(next(replies))}}]}
+
+        b._completion = completion
+        await b._heard(bytes(96000))
+        assert b.q.get_nowait().kind == "notice" and b.turn is None
+        b.stt = FakeSTT("background audio")
+        await b._heard(bytes(96000))
+        assert b.q.empty()
+        b.stt = FakeSTT("calendar")
+        await b._heard(bytes(96000))
+        event = b.q.get_nowait()
+        assert event.kind == "transcript_in" and "Show me the" in event.text and "calendar" in event.text
+        assert contexts[-1]["incomplete_request"] == "Show me the"
+        assert not b.pending_question()
+        b.clarification = ("expired", asyncio.get_running_loop().time() - 1)
+        assert not b.pending_question()
+        b.clarification = ("cancelled", asyncio.get_running_loop().time() + 15)
+        b.stop_input()
+        assert not b.pending_question()
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_local_multistep_request_survives_pause_and_router_timeout(monkeypatch):
+    from freefall.audio.stt import FakeSTT
+    from freefall.live import cues
+    from freefall.live.local import LocalLiveBackend
+
+    request = "Pull up Linear and show the latest issues in wine-n-gear"
+
+    async def run():
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(request))
+        b.cues_enabled = True
+        attempts = []
+
+        async def route(backend, text, cue):
+            attempts.append(text)
+            if len(attempts) == 1:
+                raise TimeoutError
+            return {"kind": "now", "app": "Linear", "playback": False}
+
+        monkeypatch.setattr(cues, "route", route)
+        for chunk in (tone(1.2), silence(0.68), tone(2.0), silence(0.92)):
+            for i in range(0, len(chunk), 1920):
+                await b.send_audio(chunk[i:i+1920], 24000)
+        await asyncio.gather(*b.jobs)
+        assert attempts == [request, request]
+        events = [b.q.get_nowait() for _ in range(b.q.qsize())]
+        assert [e.text for e in events if e.kind == "transcript_in"] == [request]
+        assert events[-1].args["app"] == "Linear"
+        attempts.clear()
+        await b._heard(bytes(200000), utterance_id=0)
+        assert attempts == [request] and b.pending_question() == request
+        assert b.q.get_nowait().kind == "notice" and b.q.empty()
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_live_planner_uses_newest_filtered_frame_during_pacing_gap():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.agent import LiveAgent
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        s, _ = local_session()
+        received = []
+
+        async def chat(messages, tools):
+            received.append(messages[-1]["content"][0]["image_url"]["url"])
+            return {"choices": [{"message": {"content": "Done"}}]}
+
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""), chat=chat)
+        LiveAgent(s, b, None, None)
+        await b.send_frame(s.ring.newest())
+        newest = s.ring.push(Frame(b"updated", 1280, 831, s.clock.now()))
+        await b._run_turn()
+        assert received == [newest.data_url()]
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_offline_router_names_failed_service_and_never_replays_command(monkeypatch):
+    import httpx
+    from freefall.audio.stt import FakeSTT
+    from freefall.live import cues
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT("Open Calendar"))
+        b.cues_enabled = True
+        calls = []
+
+        async def route(*args):
+            calls.append(1)
+            if len(calls) == 1:
+                raise httpx.ConnectError("unreachable")
+            return {"kind": "now", "app": "Calendar"}
+
+        monkeypatch.setattr(cues, "route", route)
+        await b._heard(bytes(96000))
+        notice = b.q.get_nowait()
+        assert notice.kind == "notice" and "Cannot reach qwen4" in notice.text
+        assert len(calls) == 1 and b.q.empty() and b.turn is None
+        await b._heard(bytes(96000))
+        assert b.q.get_nowait().kind == "transcript_in" and b.q.empty()
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_visual_loop_observes_before_opening_and_recovers_without_blind_typing():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.agent import LiveAgent
+    from freefall.live.base import LiveEvent
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        s, _ = local_session()
+        s.mode = "drive"
+        s.capabilities.update({"live.focus", "live.bindFrame"})
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""))
+        b.cues_enabled = True
+        a = LiveAgent(s, b, None, None)
+        dispatched, turns, requests = [], [], []
+        b._start_turn = turns.append
+
+        async def request(key, kind, timeout, **kwargs):
+            requests.append(kind)
+            if kind == "live.bindFrame":
+                assert int(kwargs["seq"]) == b.planned_frame.seq
+                return {"status": "ready"}
+            assert kind == "live.prepareInput"
+            return {"status": "no_focused_control"}
+
+        async def dispatch(lines):
+            dispatched.extend(lines)
+            return [lines[0] + " (ok)"]
+
+        async def fresh(predicate, timeout):
+            f = s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now() + 0.5))
+            assert predicate(f)
+            return f
+
+        s.request, s.live_act = request, dispatch
+        await a._on_event(LiveEvent("transcript_in", text="Show my project", final=True,
+                                    args={"app": "Some old hint"}))
+        assert not requests and turns == ["Show my project"] and b.frame is s.ring.newest()
+        s.ring.wait_for = fresh
+        b.planned_frame = b.frame
+        blocked = await a.tool_act(['type "query"', "press enter"])
+        assert blocked["replan"] and not dispatched and b.frame.seq > b.planned_frame.seq
+        b.planned_frame = b.frame
+        result = await a.tool_act(["press cmd+f", 'type "query"', "press enter"])
+        assert result["ok"] and dispatched == ["press cmd+f"]
+        assert b.frame.seq > b.planned_frame.seq
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_visual_loop_rejects_premature_completion_and_skips_batched_actions():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        executed, prompts = [], []
+        action = {"id": "first", "function": {"name": "act", "arguments": "{}"}}
+        replies = iter([{"tool_calls": [action, dict(action, id="obsolete")]},
+                        {"content": "Finished"}, {"tool_calls": [dict(action, id="next")]},
+                        {"content": "Verified"}])
+
+        async def chat(messages, tools):
+            prompts.append(messages)
+            return {"choices": [{"message": next(replies)}]}
+
+        async def call(c):
+            executed.append(c["function"]["name"])
+            if executed[-1] == "check":
+                return {"ok": True, "probability": 0.1 if len(executed) == 2 else 0.96}
+            return {"ok": True}
+
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""), chat=chat)
+        b.visual_loop = True
+        b.history.append({"role": "user", "content": "Show the newest issues"})
+        b._call = call
+        await b._run_turn()
+        assert executed == ["act", "check", "act", "check"]
+        assert "unverified" in str(prompts[2])
+        events = [b.q.get_nowait() for _ in range(b.q.qsize())]
+        assert [e.text for e in events if e.kind == "transcript_out"] == ["Verified"]
+        await b.close()
+
+    asyncio.run(run())
+
+
+def test_visual_loop_abandons_action_if_screen_changed_during_inference():
+    from freefall.audio.stt import FakeSTT
+    from freefall.live.agent import LiveAgent
+    from freefall.live.local import LocalLiveBackend
+
+    async def run():
+        s, _ = local_session()
+        s.mode = "drive"
+        s.capabilities.add("live.bindFrame")
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""))
+        a = LiveAgent(s, b, None, None)
+        b.planned_frame = s.ring.newest()
+        changed = BytesIO()
+        Image.new("RGB", (100, 100), "black").save(changed, "JPEG")
+        s.ring.push(Frame(changed.getvalue(), 100, 100, s.clock.now()))
+
+        async def refresh(predicate, timeout):
+            return s.ring.push(Frame(changed.getvalue(), 100, 100, s.clock.now() + 0.5))
+
+        async def forbidden(*args, **kwargs):
+            raise AssertionError("stale action reached the executor")
+
+        s.ring.wait_for = refresh
+        s.request = s.live_act = forbidden
+        for _ in range(2):
+            result = await a.tool_act(["press return"])
+            assert result["replan"] and result["error"] == "screen_changed"
+        assert (await a.tool_act(["press return"]))["terminal"]
+        await b.close()
+
+    asyncio.run(run())

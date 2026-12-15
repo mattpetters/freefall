@@ -128,7 +128,6 @@ struct SettingsView: View {
                 HStack {
                     Picker("", selection: Binding(get: { state.provider }, set: { name in
                         state.pick(provider: name)
-                        state.refreshModels()
                         state.brainSettingsChanged()
                     })) {
                         ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
@@ -140,6 +139,7 @@ struct SettingsView: View {
             if BrainLaunch.provider(named: state.provider).isServer {
                 ServerFields(state: state).id(state.provider)
             }
+            ProviderControls(state: state).id(state.provider)
         }
     }
 
@@ -194,7 +194,7 @@ struct SettingsView: View {
                     }
                 }
                 if saveFailed { Text("Could not save to Keychain. Try again.").foregroundStyle(.red) }
-                Text("Keys stay in your login Keychain. Freefall hands the selected model's key (and the OpenAI key, for voice) only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
+                Text("Freefall stores keys in your login Keychain and uses them to authenticate with the selected services. Only the brain started on this Mac receives keys from the app. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
             .id(keySaved)

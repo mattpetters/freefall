@@ -39,6 +39,13 @@ enum ConnectionStatus: Equatable { case off, connecting, connected, unreachable(
 final class AppState: ObservableObject {
     static let shared = AppState()
 
+    @Published var backgroundTarget: String? {
+        didSet {
+            guard oldValue != backgroundTarget else { return }
+            stop()
+            if session != nil { connect() }
+        }
+    }
     @Published var mode: InputMode {
         didSet {
             defaults.set(mode.rawValue, forKey: "mode")
@@ -46,6 +53,7 @@ final class AppState: ObservableObject {
                 active.close()
                 session = nil
                 status = .off
+                if live { connect() }
             }
         }
     }
@@ -87,12 +95,14 @@ final class AppState: ObservableObject {
     var pendingText: [String] = []
     var forcedMode: InputMode?
     var session: ClientSession?
+    private var recovery = LiveRecovery()
     let mic = MicStreamer()
     var audioSeq: UInt32 = 0
     var confirmStarted: [String: Date] = [:]
 
     init() {
         let d = UserDefaults.standard
+        backgroundTarget = d.string(forKey: "backgroundTarget")
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
         brainURL = d.string(forKey: "brainURL") ?? Freefall.defaultBrainURL
         let saved = d.string(forKey: "provider") ?? "OpenAI"
@@ -136,19 +146,41 @@ final class AppState: ObservableObject {
     @Published var serverModels: [String] = []
     @Published var serverNote: String?
 
-    func serverURL(_ p: BrainLaunch.Provider) -> String { defaults.string(forKey: "server.\(p.vendor)") ?? p.baseURL ?? "" }
+    func serverURL(_ p: BrainLaunch.Provider) -> String {
+        if ["deepseek", "profile"].contains(p.vendor) { return p.baseURL ?? "" }
+        return defaults.string(forKey: "server.\(p.vendor)") ?? p.baseURL ?? ""
+    }
+
+    func setLiveTransport(_ spec: String) {
+        if live { setLive(false) }
+        defaults.set(spec, forKey: "liveProvider")
+        objectWillChange.send()
+        brainSettingsChanged()
+    }
+
+    private var discovery: URLSessionDataTask?
+    private var discoveryID = UUID()
 
     /// False when the text is not an address; the old one stays.
     func setServerURL(_ raw: String, for p: BrainLaunch.Provider) -> Bool {
-        guard let u = BrainLaunch.normalizedBaseURL(raw) else { return false }
+        guard !["deepseek", "profile"].contains(p.vendor), let u = BrainLaunch.normalizedBaseURL(raw) else { return false }
         defaults.set(u, forKey: "server.\(p.vendor)")
         objectWillChange.send()
         return true
     }
 
     func pick(provider name: String) {
+        if live { setLive(false) }
+        if listening { stopListening(cancel: true) }
+        defaults.set(model, forKey: "modelFor." + provider)
+        defaults.set(liveProvider, forKey: "transportFor." + provider)
         provider = name
-        model = BrainLaunch.provider(named: name).defaultModel
+        let selected = BrainLaunch.provider(named: name)
+        model = defaults.string(forKey: "modelFor." + name) ?? selected.defaultModel
+        let transport = selected.isServer ? LiveProviders.local :
+            (selected.vendor == "openai" ? "openai-realtime:gpt-realtime-2.1" : LiveProviders.appDefault)
+        let saved = defaults.string(forKey: "transportFor." + name)
+        defaults.set(saved ?? transport, forKey: "liveProvider")
         serverModels = []
         serverNote = nil
     }
@@ -157,14 +189,17 @@ final class AppState: ObservableObject {
     func refreshModels(restart: Bool = true) {
         let p = BrainLaunch.provider(named: provider)
         guard p.isServer, let url = URL(string: serverURL(p) + "/models") else { return }
+        discovery?.cancel()
+        discoveryID = UUID()
+        let ticket = discoveryID
         serverNote = "Looking for models"
-        var req = URLRequest(url: url, timeoutInterval: 5)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
         if let a = p.keyAccount, let k = KeychainStore.read(account: a) { req.setValue("Bearer \(k)", forHTTPHeaderField: "Authorization") }
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+        discovery = DiscoverySession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             let code = (resp as? HTTPURLResponse)?.statusCode
             let ids = data.map(BrainLaunch.modelIDs) ?? []
             DispatchQueue.main.async {
-                guard let self, self.provider == p.name else { return }
+                guard let self, self.provider == p.name, self.discoveryID == ticket else { return }
                 self.serverModels = code == 200 ? ids : []
                 switch code {
                 case nil: self.serverNote = "\(p.name) is not answering at \(self.serverURL(p))"
@@ -172,18 +207,19 @@ final class AppState: ObservableObject {
                 case 401, 403: self.serverNote = "\(p.name) needs a key"
                 default: self.serverNote = "\(p.name) answered with an error (\(code!))"
                 }
-                if self.model.isEmpty, let first = ids.first {
+                if code == 200, self.model.isEmpty, let first = ids.first {
                     self.model = first
                     if restart { self.brainSettingsChanged() }
                 }
             }
-        }.resume()
+        }
+        discovery?.resume()
     }
 
     /// Plain-words check before a real run: does the picked provider have a key?
     var missingKey: String? {
         let p = BrainLaunch.provider(named: provider)
-        guard !p.isServer, let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
+        guard (!p.isServer || p.vendor == "deepseek"), let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
@@ -192,8 +228,24 @@ final class AppState: ObservableObject {
 
     // MARK: - Session
 
-    /// Start the local brain if needed (and allowed), then open the session.
+    private func recoverLive() {
+        guard live else { return }
+        guard let retry = recovery.next() else {
+            endLive(notify: false)
+            overlay.model.showError("Live disconnected. Turn Live on to retry.")
+            return
+        }
+        liveDetail = "Reconnecting"
+        NSLog("Freefall: Live reconnect in %.1fs", retry.delay)
+        DispatchQueue.main.asyncAfter(deadline: .now() + retry.delay) { [weak self] in
+            guard let self, self.live, self.recovery.current(retry.revision) else { return }
+            self.connect()
+        }
+    }
+
     func connect() {
+        recovery.invalidate()
+        if live { liveDetail = "Reconnecting" }
         session?.close()
         session = nil
         status = .connecting
@@ -207,7 +259,14 @@ final class AppState: ObservableObject {
         // Where the picked server is. Not a key, so it is passed separately.
         let picked = BrainLaunch.provider(named: provider)
         brain.extraEnvironment = picked.isServer ? [BrainLaunch.baseURLVariable(picked): serverURL(picked)] : [:]
-        brain.ensure(brainURL: brainURL, providerSpec: providerSpec, keys: { KeychainStore.keys(for: accounts) }) { [weak self] outcome in
+        if picked.vendor == "profile" { brain.extraEnvironment["FREEFALL_PROFILE_API_KEY"] = "" }
+        brain.ensure(brainURL: brainURL, providerSpec: providerSpec, keys: {
+            var keys = KeychainStore.keys(for: accounts)
+            if picked.vendor == "profile", let account = picked.keyAccount {
+                keys["FREEFALL_PROFILE_API_KEY"] = keys.removeValue(forKey: account)
+            }
+            return keys
+        }) { [weak self] outcome in
             guard let self else { return }
             switch outcome {
             case .started:
@@ -220,6 +279,7 @@ final class AppState: ObservableObject {
                 self.brainNote = why
                 self.status = .unreachable(why)
                 self.failPending(why)
+                self.recoverLive()
             }
         }
     }
@@ -227,7 +287,7 @@ final class AppState: ObservableObject {
     /// A key or the model changed: restart the brain we started so it picks them up.
     func brainSettingsChanged() {
         guard brain.running else {
-            if session != nil { connect() }  // re-apply the effective mode (Demo = dry run)
+            if session != nil || (autoStartBrain && onboarded) { connect() }  // re-apply the effective mode (Demo = dry run)
             return
         }
         DispatchQueue.global().async { [self] in
@@ -249,6 +309,7 @@ final class AppState: ObservableObject {
         var cfg = SessionConfig()
         if let u = URL(string: brainURL) { cfg.brainURL = u }
         cfg.mode = effectiveMode
+        if cfg.mode == .background { cfg.targetApp = backgroundTarget }
         cfg.driveConsent = driveConsent
         cfg.capture.includeOwnWindows = letModelSeeFreefall
         overlay.setVisibleToCapture(letModelSeeFreefall)
@@ -267,10 +328,13 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.status = .unreachable(why)
             self.failPending(why)
-            if self.live { self.endLive(notify: false) }
+            self.session = nil
+            if s.stopped { self.endLive(notify: false) }
+            else { self.recoverLive() }
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
+            if l.on { self.recovery.reset() }
             if !l.on && self.live { self.endLive(notify: false) }
             self.liveDetail = l.detail  // after endLive, which clears it and resets the buddy
             if let e = l.error { self.overlay.model.showError(e) }
@@ -337,6 +401,7 @@ final class AppState: ObservableObject {
 
     func stop() {
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
+        if live && status != .connected { endLive(notify: false) }
         session?.userStop()
     }
 
@@ -347,12 +412,15 @@ final class AppState: ObservableObject {
     func setLive(_ on: Bool) {
         if on == live { return }
         if !on { endLive(notify: true); return }
-        if listening { stopListening() }
+        if listening { stopListening(cancel: true) }
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
         mic.onChunk = { [weak self] c in
-            guard let self, self.live else { return }
-            self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
+            DispatchQueue.main.async {
+                guard let self, self.live, let session = self.session,
+                      session.live?.on == true, !session.stopped else { return }
+                self.audioSeq &+= 1
+                session.sendAudio(c, seq: self.audioSeq)
+            }
         }
         do { try mic.start() } catch {
             overlay.model.showError("Microphone unavailable")
@@ -366,6 +434,7 @@ final class AppState: ObservableObject {
 
     func endLive(notify: Bool) {
         guard live else { return }
+        recovery.reset()
         live = false
         liveDetail = nil
         mic.stop()
@@ -394,12 +463,12 @@ final class AppState: ObservableObject {
         }
     }
 
-    func stopListening() {
+    func stopListening(cancel: Bool = false) {
         guard listening, !live else { return }
         mic.stop()
         listening = false
-        session?.endAudio()
-        overlay.model.set(state: .thinking)
+        session?.endAudio(cancel: cancel)
+        overlay.model.set(state: cancel ? .idle : .thinking)
     }
 
     // MARK: - Task bookkeeping
@@ -505,5 +574,16 @@ final class PermissionsModel: ObservableObject {
         // Until an app asks, macOS does not list it under Accessibility at all.
         if pane == "Privacy_Accessibility" { _ = AXPermission.check(prompt: true) }
         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
+    }
+}
+
+
+/// Model discovery must not forward a saved bearer key through redirects.
+private final class DiscoverySession: NSObject, URLSessionTaskDelegate {
+    static let shared = URLSession(configuration: .ephemeral, delegate: DiscoverySession(), delegateQueue: nil)
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }

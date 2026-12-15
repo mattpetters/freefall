@@ -26,7 +26,8 @@ public enum BrainLaunch {
         return requested
     }
 
-    public static let providers: [Provider] = [
+    public static var providers: [Provider] { builtins + ProviderProfile.saved.map(\.provider) }
+    static let builtins: [Provider] = [
         Provider(name: "OpenRouter", vendor: "openrouter", keyAccount: "OPENROUTER_API_KEY",
                  defaultModel: "google/gemini-3.1-flash-lite", keyHint: "One key for many models: openrouter.ai/keys"),
         Provider(name: "OpenAI", vendor: "openai", keyAccount: "OPENAI_API_KEY",
@@ -45,12 +46,15 @@ public enum BrainLaunch {
                  keyHint: "Pull a vision model in Ollama first", baseURL: "http://127.0.0.1:11434/v1"),
         Provider(name: "Custom server", vendor: "custom", keyAccount: "FREEFALL_CUSTOM_API_KEY", defaultModel: "",
                  keyHint: "Any server with /v1/chat/completions", baseURL: "http://127.0.0.1:8080/v1"),
+        Provider(name: "DeepSeek", vendor: "deepseek", keyAccount: "DEEPSEEK_API_KEY",
+                 defaultModel: "deepseek-flash", keyHint: "platform.deepseek.com/api_keys",
+                 baseURL: "https://api.deepseek.com"),
         Provider(name: "Demo", vendor: "fake", keyAccount: nil,
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]
 
     /// Every Keychain account the app can store (Settings > Models > API keys).
-    public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) }
+    public static var keyAccounts: [String] { builtins.compactMap(\.keyAccount) }
 
     /// The accounts handed to the brain the app starts: the selected
     /// provider's key, the Live model's key, and the OpenAI key, which the
@@ -142,7 +146,7 @@ public enum BrainLaunch {
         while t.hasSuffix("/") { t.removeLast() }
         if t.hasSuffix("/chat/completions") { t.removeLast("/chat/completions".count) }
         guard let u = URL(string: t), ["http", "https"].contains(u.scheme?.lowercased() ?? ""), u.host?.isEmpty == false,
-              u.user == nil, u.password == nil else { return nil }
+              u.user == nil, u.password == nil, u.query == nil, u.fragment == nil else { return nil }
         return u.path.isEmpty ? t + "/v1" : t
     }
 
@@ -151,8 +155,13 @@ public enum BrainLaunch {
 
     /// Model ids from a `/v1/models` reply.
     public static func modelIDs(_ data: Data) -> [String] {
-        struct Reply: Decodable { struct Model: Decodable { var id: String }; var data: [Model] }
-        return (try? JSONDecoder().decode(Reply.self, from: data))?.data.map(\.id) ?? []
+        struct Reply: Decodable {
+            struct Model: Decodable { var id: String; var input_modalities: [String]? }
+            var data: [Model]
+        }
+        let models = (try? JSONDecoder().decode(Reply.self, from: data))?.data ?? []
+        var seen = Set<String>()
+        return models.filter { !$0.id.isEmpty && $0.input_modalities?.contains("image") != false && seen.insert($0.id).inserted }.map(\.id)
     }
 
     /// Host and port when the brain URL points at this Mac (the only case the app starts a brain).

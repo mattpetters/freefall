@@ -129,7 +129,7 @@ public struct AXNode: CustomStringConvertible {
         // A hit on a leaf is final; a hit on a container (window, group) is
         // refined by walking down, because some apps answer coarse hit tests
         // when their window is not on the current Space.
-        let containers: Set<String> = ["AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea"]
+        let containers: Set<String> = ["AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXHeading", "AXWebArea"]
         if let h = hit, !containers.contains(h.role) { return h }
         var best: (AXNode, CGFloat)?
         let roots = hit.map { $0.role == "AXApplication" ? allWindows : [$0] } ?? allWindows

@@ -100,8 +100,9 @@ public final class ClientSession {
             self.voice.play(m.payload)
         }
         connection.onClose = { [weak self] why in
-            self?.events.disconnected(why)
-            self?.close()
+            guard let self else { return }
+            self.events.disconnected(why)
+            self.close()
         }
         // Connect only after the takeover tap is installed in drive mode.
         let t = UserInputTap(clock: clock)
@@ -131,6 +132,8 @@ public final class ClientSession {
 
     public func close() {
         stopped = true
+        watchSound(nil)
+        restoreLiveFocus()
         connection.onEvent = nil
         connection.onOpen = nil
         connection.onClose = nil
@@ -158,15 +161,35 @@ public final class ClientSession {
         stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
     }
 
-    func startCapture() {
+    // ScreenCapturer restarts at frame 1 after a target relaunch. The wire
+    // sequence belongs to the entire connection, including capture retries.
+    private var captureGeneration = UUID()
+    private var wireFrame: UInt32 = 0
+
+    func startCapture(retries: Int = 2) {
+        let generation = UUID()
+        captureGeneration = generation
         let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
-            DispatchQueue.main.async { self?.sendFrame(f) }
+            DispatchQueue.main.async {
+                guard let self, self.captureGeneration == generation else { return }
+                self.sendFrame(f)
+            }
         }
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         c.onError = { [weak self] e in
             DispatchQueue.main.async {
-                self?.events.log(e)
-                if e.contains("target app exited") { self?.capturing = false }
+                guard let self, self.captureGeneration == generation else { return }
+                self.events.log(e)
+                if e.hasPrefix("capture stopped:") {
+                    self.capturing = false
+                    guard retries > 0, e.contains("connection being interrupted") else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                        guard let self, self.connection.isOpen, !self.capturing,
+                              self.captureGeneration == generation else { return }
+                        self.capturer?.stop()
+                        self.startCapture(retries: retries - 1)
+                    }
+                }
             }
         }
         capturer = c
@@ -174,6 +197,7 @@ public final class ClientSession {
         Task {
             do { try await c.start() } catch {
                 await MainActor.run {
+                    guard self.captureGeneration == generation else { return }
                     self.capturing = false
                     self.events.log("capture failed: \(error.localizedDescription)")
                 }
@@ -230,11 +254,37 @@ public final class ClientSession {
         send(EventType.inputTextAppend, ["text": text])
     }
 
+    private var soundListener: SoundListener?
+    private var soundToken: String?
+
+    private func watchSound(_ token: String?) {
+        soundListener = nil
+        soundToken = nil
+        guard let token, !token.isEmpty, !stopped, live?.provider?.hasPrefix("local:") == true else { return }
+        soundToken = token
+        do {
+            soundListener = try SoundListener { [weak self] label, confidence, time in
+                DispatchQueue.main.async {
+                    guard let self, self.soundToken == token else { return }
+                    self.send("live.sound", ["token": token, "label": label,
+                                              "confidence": String(confidence), "time": String(time)])
+                }
+            }
+            send("live.sound", ["token": token, "label": "ready"])
+        } catch {
+            send("live.sound", ["token": token, "label": "failed"])
+            soundToken = nil
+        }
+    }
+
     public func sendAudio(_ chunk: Data, seq: UInt32) {
+        soundListener?.feed(chunk)
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
     }
 
-    public func endAudio() { connection.send(Envelope(type: EventType.inputAudioEnd, session: sessionID, ts: clock.now(), data: [:])) }
+    public func endAudio(cancel: Bool = false) {
+        send(EventType.inputAudioEnd, ["cancel": cancel])
+    }
 
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
 
@@ -247,6 +297,7 @@ public final class ClientSession {
     }
 
     public func stopLive() {
+        watchSound(nil)
         send(EventType.liveStop, [String: String]())
         voice.flush()
     }
@@ -271,13 +322,20 @@ public final class ClientSession {
         }
     }
 
-    func sendFrame(_ f: CapturedFrame) {
+    func sendFrame(_ captured: CapturedFrame) {
         guard connection.isOpen else { return }
+        var f = captured
+        wireFrame &+= 1
+        f.seq = wireFrame
         connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
         send(EventType.mediaFrameMeta, f.meta)
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
         frames[f.seq] = f.mapping
-        if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
+        if config.mode == .drive { frameOwners[f.seq] = Apps.frontmost }
+        if frames.count > 64, let oldest = frames.keys.min() {
+            frames[oldest] = nil
+            frameOwners[oldest] = nil
+        }
         latest = f.mapping
         events.frame(f)
         refreshElements(seq: f.seq, mapping: f.mapping)
@@ -366,6 +424,108 @@ public final class ClientSession {
         connection.send(Envelope(type: EventType.clientState, session: sessionID, ts: clock.now(), data: data))
     }
 
+    private let inputFocus = InputFocus()
+    private var frameOwners: [UInt32: NSRunningApplication] = [:]
+    private var expectedApp: NSRunningApplication?
+    private var returnApp: NSRunningApplication?
+    private var liveBrowser: NSRunningApplication?
+
+    private var launching: Task<Void, Never>?
+
+    static func visibleFocus(expected: pid_t, focused: pid_t, window: CGRect,
+                             display: CGRect, visible: [CGRect]) -> Bool {
+        guard expected > 0, expected == focused, !window.isEmpty,
+              display.contains(CGPoint(x: window.midX, y: window.midY)) else { return false }
+        return visible.contains { bounds in
+            let overlap = bounds.intersection(window)
+            return !overlap.isNull && overlap.width * overlap.height >= 0.9 * window.width * window.height
+        }
+    }
+
+    private func verifyLiveWindow(_ key: String, submit: Bool) {
+        func reply(_ status: String) {
+            send("live.focusResult", ["query_id": key, "status": status])
+        }
+        guard !stopped, live?.provider?.hasPrefix("local:") == true, config.mode == .drive,
+              let app = expectedApp, Apps.frontmost == app, !app.isTerminated else {
+            reply("focus_changed")
+            return
+        }
+        let pid = app.processIdentifier
+        let display = CGDisplayBounds(config.capture.displayID)
+        work.async { [weak self] in
+            let fieldMatches = !submit || self?.inputFocus.matchesPendingURL(pid: pid) == true
+            let window = AXNode.application(pid: pid).node(kAXFocusedWindowAttribute)
+            let visible = ScreenCapturer.windowBounds(pid: pid).map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
+            let verified = Self.visibleFocus(expected: pid, focused: window?.pid ?? 0,
+                                              window: window?.frame ?? .zero, display: display, visible: visible)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let ok = fieldMatches && verified && !self.stopped && self.expectedApp == app && Apps.frontmost == app && !app.isTerminated
+                self.send("live.focusResult", ["query_id": key, "status": ok ? (submit ? "url_matched" : "visible_focused") : "unverified"])
+            }
+        }
+    }
+
+    private func openLiveApp(_ name: String, query: String, restore: Bool) {
+        func reply(_ status: String) {
+            send("live.appResult", ["query_id": query, "status": status])
+        }
+        guard !stopped else { reply("session stopped"); return }
+        guard live?.provider?.hasPrefix("local:") == true else { reply("local Live required"); return }
+        guard config.mode == .background || (config.mode == .drive && config.driveConsent)
+        else { reply("input mode does not permit launching apps"); return }
+        guard launching == nil else { reply("another app is opening"); return }
+        guard let (url, id, item) = LiveAppLauncher.resolve(name.trimmingCharacters(in: .whitespaces), target: config.targetApp)
+        else { reply(config.targetApp == nil ? "app not found" : "app not found or outside selected target"); return }
+        let previous = Apps.frontmost
+        launching = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.launching = nil }
+            guard !Task.isCancelled else { return }
+            var method = "already_front"
+            if previous?.bundleIdentifier != id {
+                if item?.perform(kAXPressAction) == true {
+                    method = "dock"
+                } else {
+                    method = "launch"
+                    do {
+                        _ = try await NSWorkspace.shared.openApplication(at: url, configuration: .init())
+                    } catch { reply("launch_failed"); return }
+                }
+            }
+            for _ in 0..<70 {
+                guard !Task.isCancelled else { return }
+                if let app = Apps.frontmost, app.bundleIdentifier == id {
+                    self.expectedApp = app
+                    if restore, previous != app, self.returnApp == nil {
+                        self.returnApp = previous
+                        self.liveBrowser = app
+                    }
+                    if self.config.targetApp != nil, !self.capturing, self.connection.isOpen {
+                        self.capturer?.stop()
+                        self.startCapture()
+                    }
+                    reply(method)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            reply("not_frontmost")
+        }
+    }
+
+    private func restoreLiveFocus() {
+        launching?.cancel()
+        expectedApp = nil
+        defer { returnApp = nil; liveBrowser = nil }
+        guard let previous = returnApp, !previous.isTerminated, let browser = liveBrowser,
+              Apps.frontmost == browser else { return }
+        if previous.activate(options: []) {
+            events.log("Live restored \(previous.localizedName ?? "?")")
+        }
+    }
+
     // MARK: - Incoming
 
     func handle(_ env: Envelope) {
@@ -407,10 +567,57 @@ public final class ClientSession {
             }
         case EventType.axQuery:
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
+        case "live.refreshCapture":
+            guard let data = try? env.payload([String: String].self), let key = data["query_id"] else { return }
+            guard config.captureEnabled, connection.isOpen, !stopped,
+                  live?.provider?.hasPrefix("local:") == true,
+                  expectedApp == nil || (expectedApp?.isTerminated == false && Apps.frontmost == expectedApp) else {
+                send("live.focusResult", ["query_id": key, "status": "capture target unavailable"])
+                return
+            }
+            capturer?.stop()
+            startCapture(retries: 0)
+            send("live.focusResult", ["query_id": key, "status": "restarting"])
+        case "live.bindFrame":
+            guard let data = try? env.payload([String: String].self), let key = data["query_id"] else { return }
+            guard !stopped, live != nil, config.mode == .drive,
+                  let seq = UInt32(data["seq"] ?? ""), let owner = frameOwners[seq],
+                  !owner.isTerminated, owner == Apps.frontmost else {
+                send("live.focusResult", ["query_id": key, "status": "foreground_changed"])
+                return
+            }
+            expectedApp = owner
+            send("live.focusResult", ["query_id": key, "status": "ready"])
+        case "live.verifyWindow":
+            if let data = try? env.payload([String: String].self), let key = data["query_id"] {
+                verifyLiveWindow(key, submit: data["submit"] == "yes")
+            }
+        case "live.prepareInput":
+            if let data = try? env.payload([String: String].self), let key = data["query_id"],
+               let text = data["text"], !stopped, live != nil {
+                let identity = expectedApp?.bundleIdentifier ?? data["app"] ?? ""
+                work.async { [weak self] in
+                    guard let self else { return }
+                    let result = self.inputFocus.prepare(appName: identity, text: text,
+                                                         navigation: data["navigation"] == "yes")
+                    DispatchQueue.main.async {
+                        self.send("live.focusResult", ["query_id": key, "status": result])
+                    }
+                }
+            }
+        case "live.watchSound":
+            if let data = try? env.payload([String: String].self) { watchSound(data["token"]) }
+        case "live.openApp":
+            if let request = try? env.payload([String: String].self),
+               let name = request["name"], let query = request["query_id"] {
+                openLiveApp(name, query: query, restore: request["restore"] == "yes")
+            }
+        case "live.restoreFocus":
+            restoreLiveFocus()
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
-                if !l.on { voice.flush() }
+                if !l.on { watchSound(nil); restoreLiveFocus(); voice.flush() }
                 overlay?.model.set(state: l.on ? .listening : .idle)
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
@@ -506,8 +713,16 @@ public final class ClientSession {
         }
         let run = { [weak self] in
             guard let self, self.generation == ticket else { return }
+            let guardInput = self.live != nil && backend.mode != .dryRun
+            let pinned = self.expectedApp
             self.work.async {
-                let out = backend.execute(command, mapping: mapping)
+                let out: ExecOutcome
+                if guardInput && ((pinned != nil && Apps.frontmost != pinned) ||
+                    !self.inputFocus.permits(command, executor: backend)) {
+                    out = ExecOutcome(ok: false, error: "focus_changed", via: "none")
+                } else {
+                    out = backend.execute(command, mapping: mapping)
+                }
                 DispatchQueue.main.async {
                     if self.generation == ticket { self.finish(cmd, out) }
                 }
@@ -583,12 +798,16 @@ public final class ClientSession {
         case .killAll:
             halt(nack: .escape)
             stopped = true
+            watchSound(nil)
+            restoreLiveFocus()
             overlay?.model.set(state: .paused, text: "Stopped")
         }
     }
 
     public func userStop() {
         stopped = true
+        watchSound(nil)
+        restoreLiveFocus()
         halt(nack: .escape)
     }
 

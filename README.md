@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
 </p>
 
-<p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
+<p align="center"><b>An open-source alternative to Skydive, work in progress.</b></p>
 
 <p align="center">
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
@@ -20,12 +20,29 @@
 
 Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
+## Approach
+
+This repository is a fork of [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall). Work here does not go back to the original project.
+
+The fork is moving Live mode to a local model stack: Parakeet for speech recognition, a local Qwen planner and a local decision model. The existing executor and safety gate stay as they are. The cloud provider profiles remain in the code and still work as before.
+
+The work follows these rules:
+
+1. **Measure first.** A recorded baseline comes before any runtime change, and each change is compared with it on the same seeded scenarios.
+2. **Speed comes from speech, not from a bigger model.** Freefall prepares while you speak and acts when a complete command ends. Simple commands resolve locally without a planner call.
+3. **Refer to the moment you spoke.** A short, bounded visual memory lets "mark that" mean what was on screen when you said it.
+4. **Stopping wins.** "Stop" and manual takeover skip planning, pause dispatch and cancel queued actions.
+5. **Only your directed speech can authorize an action.** Played audio, on-screen text and observer output never can.
+6. **Every new path is a switch that is off by default.** Each one can be disabled cleanly, with no silent fallback to a cloud service.
+
+See the [Roadmap](#roadmap) for what is done and what is open.
+
 ## Try it in 60 seconds
 
 You need macOS 14 or later, the Command Line Tools (`xcode-select --install`, no Xcode) and Python 3.11+ or [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone https://github.com/walidboulanouar/freefall && cd freefall
+git clone https://github.com/mattpetters/freefall && cd freefall
 make app                      # Python brain in .venv + Freefall.app, one command
 open app/build/Freefall.app
 ```
@@ -122,12 +139,17 @@ freefall replay runs/                                                  # timing 
 
 ## Live mode (preview)
 
-Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (about one frame per second while you talk, fewer when idle) and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run.
+In **Settings → Models**, choose a planner and a Live connection. Selecting a different provider stops Live. Turn it on again when ready. The app remembers each provider’s model and Live connection.
+
+- **DeepSeek** defaults to `deepseek-flash`. Save a DeepSeek Platform bearer key in Keychain, then use **Connect** to refresh the model list. [DeepSeek’s model table](https://api-docs.deepseek.com/quick_start/pricing) identifies the current revision behind this moving alias. Freefall disables thinking for interactive calls.
+- **Add provider** saves an OpenAI-compatible Chat Completions endpoint. Enter the API base including its version path. HTTPS is required outside loopback. Each profile has a separate Keychain account. Discovery reads `GET /models` and filters known text-only models. Enter an ID manually if discovery is unavailable. The model must support images and tool calls.
+- **Selected planner · HTTP** runs speech segmentation, transcription and routing separately from planning. A hosted planner receives accepted requests, tool context and screenshots. The desktop app preserves a configured loopback planner for intent routing when switching to DeepSeek or a profile. For an explicit local router set `live_router = "custom:qwen4"` with your actual local server and model, and configure a loopback Clef decider. Speech transcription and verification use their own configured endpoints.
+- **Realtime WebSocket** sends microphone audio and screen updates to the chosen service. OpenAI Realtime and Gemini Live use separate credentials. A compatible profile can also use the OpenAI Realtime protocol at its base URL plus `/realtime`. Enter its realtime model ID and press Return. A Chat Completions endpoint alone does not imply Realtime support.
+- **Diagnostics** in `~/Library/Logs/Freefall/brain.log` report transcription, filtering, intent, planner and tool durations. Compare the same request across providers. Tool dispatch alone cannot prove that the task succeeded.
 
 - **Tools.** `act` runs command lines, `find` resolves a described target from the target app's accessibility tree first and falls back to a grounding model, `check` asks the decision model whether something is done, `say` shows text in the speech bubble, and `task` hands longer multi-step work to the regular planner.
 - **Same safety.** Every action goes through the same gate as the rest of Freefall: risk check, confirmation for sends and deletes, dry-run, Background and Drive modes, and Esc twice. Raw coordinates are only accepted near something `find` returned.
 - **Privacy.** With a target app set, only that app is captured and read: accessibility lookups read the target app only, password field values are never read, and anything outside the target app's windows is masked out of the frames.
-- **Local.** `live_provider = "local"` runs Live on your own servers with no key: `stt` hears you (for example Parakeet on an MLX server), `provider` sees the screen and picks the tools, and `decider` checks risk. The app uses it by itself when the selected model is a local server.
 - **Marks.** Ask "where is...", "circle..." or "point at...": `draw` puts circles, boxes, arrows, underlines and labels on your screen. Drawing never clicks or types.
 - **Cloud providers.** `gemini-live:<model>` (default for cloud models) or `openai-realtime:<model>`. `qwen:<model>` (Qwen Omni realtime) is experimental and untested: the CLI can use it, the app never offers it. `fake:fixture` runs offline for tests.
 
@@ -337,10 +359,39 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 ## Roadmap
 
-- Signed and notarized app downloads, so you do not need to build the app yourself.
-- MCP server: more tools and remote brains.
-- More providers and decision backends.
-- Published latency benchmarks across models.
+Status on 2026-12-15. Work happens on the branch `codex/live-perception`. No latency or accuracy numbers are published yet, and the numbers elsewhere in this README were not measured again on this fork.
+
+**Done** (on `codex/live-perception`, not yet on `main`)
+
+- [x] Live mode on local servers, with speech segmentation, transcription and intent routing separate from planning.
+- [x] Live mode looks at the screen before each action and checks the requested outcome after it.
+- [x] Provider profiles with separate Keychain accounts, and a selectable Live connection per provider.
+- [x] An unreachable model server is named instead of asking you to rephrase.
+
+**In progress**
+
+- [ ] Shared event contracts and a redacted trace format for the new Live pipeline.
+- [ ] A recorded baseline and seeded benchmark scenarios (scroll, duplicate labels, moved controls, interrupted commands).
+- [ ] Incremental speech: partial transcripts, a shorter end-of-speech wait for complete commands, and a fast local stop.
+
+**Next**
+
+- [ ] Time-aligned visual memory, so a mark refers to the moment you spoke.
+- [ ] Local targeting for scroll, mark and unique visible labels, with a fresh check before any action.
+- [ ] Settings, status display and rollback for the four new switches.
+- [ ] Integration into the Live loop in three checkpoints: fast commands, then visual memory, then the optional inputs.
+- [ ] Independent validation at each checkpoint, including stale callbacks, on-screen prompt injection and repeated stop.
+
+**Experiments** (off by default, kept only if they measure better)
+
+- [ ] Application audio as a separate input for sound cues.
+- [ ] A local audiovisual observer model that reports what it sees and hears. It has no tools and cannot act.
+
+**From the original project, not scheduled here**
+
+- [ ] Signed and notarized app downloads.
+- [ ] MCP server: more tools and remote brains.
+- [ ] Published latency benchmarks across models.
 
 ## Contributing
 

@@ -277,14 +277,20 @@ class Session:
                             }
                         )
             case "input.audio.end":
-                if (
-                    not self.audio
-                    or self.transcription
-                    and not self.transcription.done()
-                ):
-                    raise ValueError("missing audio or busy")
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio)))
+                # Always consume this recording, including on cancellation or
+                # overlap. Otherwise the next utterance inherits old audio.
+                pcm = bytes(self.audio)
                 self.audio.clear()
+                if d.get("cancel") is True or self.live is not None:
+                    return
+                if self.transcription and not self.transcription.done():
+                    if pcm:
+                        await self.emit("error", code="audio", message="Still transcribing the previous recording")
+                    return
+                if not pcm:
+                    await self.emit("computer.label.updated", label=self.status)
+                    return
+                self.transcription = asyncio.create_task(self.listen(pcm))
             case "input.text.append":
                 await self.start(d["text"])
             case "client.state":
@@ -315,7 +321,10 @@ class Session:
                     pass  # already told the client; the session goes on without Live
             case "live.stop":
                 await self.live_stop()
-            case "ax.result":
+            case "live.sound":
+                if self.live and getattr(self.live.backend, "cues_enabled", False):
+                    self.live.backend.sound_event(d)
+            case "ax.result" | "live.appResult" | "live.focusResult":
                 self.resolve(d["query_id"], d)
             case "ax.elements":
                 # Only from a client bound to one target app: its tables hold
@@ -478,6 +487,9 @@ class Session:
             why = live_start_error(exc)
             await self.emit("live.state", on=False, provider=spec, error=why)
             raise LiveStartError(why) from exc
+        if "sound.cues" in self.capabilities and getattr(backend, "speech_filter", None) is not None:
+            from ..config import is_loopback
+            backend.cues_enabled = is_loopback(backend.url) or getattr(backend, "router", None) is not None
         grounder = None
         grounder_spec = getattr(backend, "grounder", "") or cfg.grounder
         if grounder_spec:
@@ -501,11 +513,12 @@ class Session:
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
         await self.label("Listening")
 
-    async def live_stop(self):
+    async def live_stop(self, *, notify=True):
         agent, self.live = self.live, None
         if agent is not None:
             await agent.close()
-            await self.emit("live.state", on=False, provider=agent.backend.name)
+            if notify:
+                await self.emit("live.state", on=False, provider=agent.backend.name)
 
     async def ax_query(self):
         """Actionable elements of the session's target app (only that app when
@@ -554,6 +567,8 @@ class Session:
         self.audio.clear()
         if self.live is not None:
             self.live.cancel_tools()
+            if getattr(self.live.backend, "cues_enabled", False):
+                self.live.backend.stop_input()
         self.fresh_after = self.clock.now()
         for job in (self.transcription, self.job):
             if job and not job.done() and job != asyncio.current_task():
@@ -570,7 +585,7 @@ class Session:
 
     async def close(self):
         await self.stop(False)
-        await self.live_stop()
+        await self.live_stop(notify=False)
         if self.capture:
             self.capture.stop()
         self.tasks.close()
