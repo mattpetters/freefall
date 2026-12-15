@@ -59,6 +59,12 @@ FREEFALL_ENVS = {
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
 }
 
+# Experimental local Live paths, all off unless set to a real true
+# (contracts.SETTINGS; contracts.effective_settings holds the dependency rule).
+LIVE_SETTINGS = ("live_fast_commands", "live_timeline", "live_playback", "live_observer")
+LOOPBACK_ONLY = ("live_playback", "live_observer")  # their media never leaves this Mac
+LIVE_STATES = ("off", "ready", "starting", "on", "degraded", "unavailable")
+
 CONFIG_PATHS = [
     Path.home() / ".config" / "freefall" / "config.toml",
     Path("freefall.toml"),
@@ -122,6 +128,13 @@ class Config:
     live_provider: str = "gemini-live:gemini-4-live"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    # Experiments, off by default. An app that sends `live.settings` replaces
+    # all of these for its session; they serve clients that do not.
+    live_fast_commands: bool = False
+    live_timeline: bool = False
+    live_playback: bool = False  # needs live_timeline and live_playback_app
+    live_playback_app: str = ""  # bundle id: the one app whose sound may be heard
+    live_observer: bool = False  # needs live_timeline
 
     # storage
     runs_dir: str = "runs"
@@ -162,6 +175,12 @@ class Config:
             envs.remove(env_name)
         envs.insert(0, env_name)
 
+    def live_request(self, *, loopback: bool, target_app: str | None) -> LiveRequest:
+        """The settings for a session whose client sent none (revision 0)."""
+        data = {"rev": 0, "settings": {name: getattr(self, name) for name in LIVE_SETTINGS},
+                "playback_app": self.live_playback_app}
+        return live_request(data, loopback=loopback, target_app=target_app)
+
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -169,6 +188,73 @@ class Config:
 
 def is_loopback(url: str) -> bool:
     return (urlsplit(url).hostname or "") in {"127.0.0.1", "localhost", "::1"}
+
+
+@dataclass(frozen=True)
+class LiveRequest:
+    """What a session was asked to run, and what it may run."""
+
+    rev: int  # echoed in the report, so the app knows which request it answers
+    requested: dict[str, bool]
+    allowed: dict[str, bool]  # the only switches the session may act on
+    blocked: dict[str, str]  # requested but not allowed: contracts.Reason value
+    playback_app: str | None
+
+
+def live_request(data: dict[str, Any], *, loopback: bool, target_app: str | None) -> LiveRequest:
+    """Check a `live.settings` request from the app (or `Config.live_request`).
+
+    `loopback` is whether the client connection stays on this Mac. Playback is
+    allowed only for the app it was authorized for, and only while that app is
+    the session's target. Anything malformed counts as off.
+    """
+    from .live.contracts import Reason, effective_settings
+
+    rev = data.get("rev")
+    if type(rev) is not int or not 0 <= rev < 2**53:
+        raise ValueError("invalid live settings revision")
+    raw = data.get("settings")
+    raw = raw if isinstance(raw, dict) else {}
+    requested = {name: raw.get(name) is True for name in LIVE_SETTINGS}
+    app = data.get("playback_app")
+    app = app if isinstance(app, str) and 0 < len(app) <= 256 and app.isprintable() else None
+    effective = effective_settings(requested)
+    blocked = {name: Reason.MISSING.value for name in LIVE_SETTINGS if requested[name] and not effective[name]}
+    for name in LOOPBACK_ONLY:
+        if effective[name] and not loopback:
+            blocked[name] = Reason.PRIVACY.value
+    if effective["live_playback"] and "live_playback" not in blocked and (app is None or app != target_app):
+        blocked["live_playback"] = Reason.TARGET_CHANGED.value if app and target_app else Reason.MISSING.value
+    allowed = {name: effective[name] and name not in blocked for name in LIVE_SETTINGS}
+    return LiveRequest(rev, requested, allowed, blocked, app)
+
+
+def live_report(request: LiveRequest, states: dict[str, tuple[str, str]] | None = None) -> dict[str, Any]:
+    """Data for the brain's `live.settings` event: what really runs.
+
+    `states` maps a setting to (state, reason) as the runtime knows it. State is
+    one of LIVE_STATES, reason a contracts.Reason value or "". Pass "off" only
+    after the feature's work has ended and its buffers are cleared: the app
+    shows it as proof of that. An allowed setting missing from `states` is
+    reported as unsupported, never as running.
+    """
+    from .live.contracts import Reason
+
+    features = {}
+    for name in LIVE_SETTINGS:
+        if states and name in states:
+            state, reason = states[name]  # the truth, even for a switch that should be off
+        elif request.allowed[name]:
+            state, reason = "unavailable", Reason.UNSUPPORTED.value
+        else:
+            state, reason = "off", ""
+        if name in request.blocked and state == "off":
+            state, reason = "unavailable", request.blocked[name]
+        if state not in LIVE_STATES:
+            raise ValueError("unknown live setting state")
+        features[name] = {"state": state, "reason": Reason(reason).value if reason else ""}
+    heard = features["live_playback"]["state"] in ("starting", "on", "degraded")
+    return {"rev": request.rev, "features": features, "playback_app": request.playback_app if heard else None}
 
 
 def _apply(cfg: Config, data: dict[str, Any]) -> None:
@@ -180,6 +266,8 @@ def _apply(cfg: Config, data: dict[str, Any]) -> None:
                 cfg.set_key_env(vendor, str(env_name))
         elif key == "base_urls" and isinstance(value, dict):
             cfg.base_urls.update({k: str(v) for k, v in value.items()})
+        elif key in LIVE_SETTINGS:
+            setattr(cfg, key, value is True)  # "false" in quotes must not enable one
         elif key in names:
             setattr(cfg, key, value)
 

@@ -1,0 +1,34 @@
+{
+  "request": {
+    "rev": 3,
+    "settings": {
+      "live_fast_commands": true,
+      "live_timeline": true,
+      "live_playback": true,
+      "live_observer": true
+    },
+    "playback_app": "com.example.player"
+  },
+  "report": {
+    "rev": 3,
+    "features": {
+      "live_fast_commands": {
+        "state": "on",
+        "reason": ""
+      },
+      "live_timeline": {
+        "state": "on",
+        "reason": ""
+      },
+      "live_playback": {
+        "state": "on",
+        "reason": ""
+      },
+      "live_observer": {
+        "state": "unavailable",
+        "reason": "unavailable"
+      }
+    },
+    "playback_app": "com.example.player"
+  }
+}
