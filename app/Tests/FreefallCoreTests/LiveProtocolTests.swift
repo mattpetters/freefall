@@ -20,6 +20,15 @@ import Testing
         #expect(try q.payload(AXQuery.self).query_id == "ax_1")
     }
 
+    @Test func liveStateDetailNamesTheModelWhenOnAndTheReasonWhenOff() throws {
+        func detail(_ data: String) throws -> String? {
+            try envelope(#"{"type":"live.state","id":"e1","ts":1,"data":\#(data)}"#).payload(LiveState.self).detail
+        }
+        #expect(try detail(#"{"on":true,"provider":"gemini-live:gemini-4-live","fps":1.0}"#) == "gemini-4-live · 1 fps")
+        #expect(try detail(#"{"on":false,"provider":"gemini-live:gemini-4-live","error":"Live is cloud-only: no Gemini API key"}"#) == "Live is cloud-only: no Gemini API key")
+        #expect(try detail(#"{"on":false,"provider":"gemini-live:gemini-4-live"}"#) == nil)  // a normal stop
+    }
+
     @Test func axResultEncodesElementsInFramePixels() throws {
         let r = AXResult(queryID: "ax_1", app: "FixtureApp", elements: [
             AXElementInfo(role: "AXTextField", placeholder: "Search", id: "search-field", x: 907, y: 558, w: 259, h: 20),

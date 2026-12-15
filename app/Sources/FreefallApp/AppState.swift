@@ -269,8 +269,9 @@ final class AppState: ObservableObject {
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
-            self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
             if !l.on && self.live { self.endLive(notify: false) }
+            self.liveDetail = l.detail  // after endLive, which clears it and resets the buddy
+            if let e = l.error { self.overlay.model.showError(e) }
         }
         s.events.say = { [weak self] text in self?.demoSaid = text }
         s.events.label = { [weak self] l in 

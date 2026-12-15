@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import re
 import struct
 import uuid
 from dataclasses import asdict
@@ -37,6 +38,18 @@ def plain_error(error):
     if "no frames" in e:
         return "No screen image (Screen Recording is off?)"
     return "The model returned an error"
+
+
+class LiveStartError(ValueError):
+    """Live did not start. The client already has the reason in `live.state`."""
+
+
+def live_start_error(exc):
+    """Why Live did not start, in at most 40 characters (the buddy label's limit)."""
+    if m := re.match(r"no (\w+) API key", str(exc)):
+        name = {"openai": "OpenAI"}.get(m[1].lower(), m[1])
+        return f"Live is cloud-only: no {name} API key"
+    return "cannot start the live session"
 
 
 class Session:
@@ -296,7 +309,10 @@ class Session:
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "live.start":
-                await self.live_start(d.get("provider"))
+                try:
+                    await self.live_start(d.get("provider"))
+                except LiveStartError:
+                    pass  # already told the client; the session goes on without Live
             case "live.stop":
                 await self.live_stop()
             case "ax.result":
@@ -455,7 +471,13 @@ class Session:
         if self.live is not None or self.guard_tripped():
             return
         cfg = self.cfg
-        backend = make_backend(provider or cfg.live_provider, cfg, silence_ms=cfg.live_silence_ms)
+        spec = provider or cfg.live_provider
+        try:
+            backend = make_backend(spec, cfg, silence_ms=cfg.live_silence_ms)
+        except Exception as exc:
+            why = live_start_error(exc)
+            await self.emit("live.state", on=False, provider=spec, error=why)
+            raise LiveStartError(why) from exc
         grounder = None
         if cfg.grounder:
             try:
@@ -468,10 +490,11 @@ class Session:
         agent = LiveAgent(self, backend, resolver, decider)
         try:
             await agent.start()
-        except Exception:
+        except Exception as exc:
             await backend.close()
-            await self.emit("live.state", on=False, provider=backend.name, error="cannot start the live session")
-            raise ValueError("live session failed to start")
+            why = live_start_error(exc)
+            await self.emit("live.state", on=False, provider=backend.name, error=why)
+            raise LiveStartError(why) from exc
         self.live = agent
         self.audio.clear()
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
