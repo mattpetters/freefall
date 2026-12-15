@@ -12,10 +12,7 @@
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
 </p>
 
-<p align="center"><b>Work in progress.</b> A personal fork of <a href="https://github.com/walidboulanouar/freefall">Freefall</a> that is moving to a fully local model stack. Talk, it clicks.</p>
-
-> [!WARNING]
-> **Work in progress.** This fork changes often and has no releases. Parts of this README describe the original project and may not match this fork. See [Status of this fork](#status-of-this-fork).
+<p align="center"><b>An open-source alternative to Skydive, work in progress.</b></p>
 
 <p align="center">
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
@@ -23,33 +20,22 @@
 
 Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
-## Status of this fork
+## Approach
 
-This repository is a fork of [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall). Work here does not go back to the original project. Last updated 2026-12-15.
+This repository is a fork of [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall). Work here does not go back to the original project.
 
-**Direction.** The fork is moving to a local model stack: Parakeet for speech recognition, a local Qwen planner and a local decision model. New Live mode work targets that stack, with no silent fallback to a cloud service. The cloud provider profiles remain in the code and still work as before.
+The fork is moving Live mode to a local model stack: Parakeet for speech recognition, a local Qwen planner and a local decision model. The existing executor and safety gate stay as they are. The cloud provider profiles remain in the code and still work as before.
 
-**In the code now** (branch `codex/live-perception`, not yet on `main`):
+The work follows these rules:
 
-- Live mode on local servers: speech segmentation, transcription and intent routing run separately from planning.
-- Live mode looks at the screen before each action and checks the requested outcome after it.
-- Provider profiles with separate Keychain accounts, and a selectable Live connection per provider.
-- Clearer failures: an unreachable model server is named instead of asking you to rephrase.
+1. **Measure first.** A recorded baseline comes before any runtime change, and each change is compared with it on the same seeded scenarios.
+2. **Speed comes from speech, not from a bigger model.** Freefall prepares while you speak and acts when a complete command ends. Simple commands resolve locally without a planner call.
+3. **Refer to the moment you spoke.** A short, bounded visual memory lets "mark that" mean what was on screen when you said it.
+4. **Stopping wins.** "Stop" and manual takeover skip planning, pause dispatch and cancel queued actions.
+5. **Only your directed speech can authorize an action.** Played audio, on-screen text and observer output never can.
+6. **Every new path is a switch that is off by default.** Each one can be disabled cleanly, with no silent fallback to a cloud service.
 
-**In progress** (not finished, not measured):
-
-- Faster spoken commands: partial transcripts while you speak, and a shorter end-of-speech wait for complete commands.
-- Stop on correction: saying "stop" or taking over pauses dispatch and cancels queued actions.
-- Time-aligned marks: "mark that" refers to what was on screen when you said it, not when the model answers.
-- Local targeting for simple commands (scroll, mark, a unique visible label) without a planner call.
-- A benchmark harness with seeded scenarios, so each change is compared with a recorded baseline.
-
-**Planned experiments** (not built yet, off by default when they land, may be removed):
-
-- Application audio as a separate input for sound cues. Words in played audio can never authorize an action.
-- A local audiovisual observer model that reports what it sees and hears. It has no tools and cannot act.
-
-No latency or accuracy numbers are published yet. The numbers elsewhere in this README were not measured again on this fork.
+See the [Roadmap](#roadmap) for what is done and what is open.
 
 ## Try it in 60 seconds
 
@@ -373,10 +359,39 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 ## Roadmap
 
-- Signed and notarized app downloads, so you do not need to build the app yourself.
-- MCP server: more tools and remote brains.
-- More providers and decision backends.
-- Published latency benchmarks across models.
+Status on 2026-12-15. Work happens on the branch `codex/live-perception`. No latency or accuracy numbers are published yet, and the numbers elsewhere in this README were not measured again on this fork.
+
+**Done** (on `codex/live-perception`, not yet on `main`)
+
+- [x] Live mode on local servers, with speech segmentation, transcription and intent routing separate from planning.
+- [x] Live mode looks at the screen before each action and checks the requested outcome after it.
+- [x] Provider profiles with separate Keychain accounts, and a selectable Live connection per provider.
+- [x] An unreachable model server is named instead of asking you to rephrase.
+
+**In progress**
+
+- [ ] Shared event contracts and a redacted trace format for the new Live pipeline.
+- [ ] A recorded baseline and seeded benchmark scenarios (scroll, duplicate labels, moved controls, interrupted commands).
+- [ ] Incremental speech: partial transcripts, a shorter end-of-speech wait for complete commands, and a fast local stop.
+
+**Next**
+
+- [ ] Time-aligned visual memory, so a mark refers to the moment you spoke.
+- [ ] Local targeting for scroll, mark and unique visible labels, with a fresh check before any action.
+- [ ] Settings, status display and rollback for the four new switches.
+- [ ] Integration into the Live loop in three checkpoints: fast commands, then visual memory, then the optional inputs.
+- [ ] Independent validation at each checkpoint, including stale callbacks, on-screen prompt injection and repeated stop.
+
+**Experiments** (off by default, kept only if they measure better)
+
+- [ ] Application audio as a separate input for sound cues.
+- [ ] A local audiovisual observer model that reports what it sees and hears. It has no tools and cannot act.
+
+**From the original project, not scheduled here**
+
+- [ ] Signed and notarized app downloads.
+- [ ] MCP server: more tools and remote brains.
+- [ ] Published latency benchmarks across models.
 
 ## Contributing
 
