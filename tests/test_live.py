@@ -702,8 +702,10 @@ def test_foreground_retry_requires_new_frame_and_verified_label():
     from freefall.live.agent import LiveAgent
     from freefall.decide.base import Answer
 
-    async def run(score):
+    async def run(score, proof=None):
         s, _ = local_session()
+        if proof:
+            s.capabilities.add("live.window")
         s.capabilities.add("live.focus")
         s.mode = "drive"
         views = []
@@ -713,7 +715,9 @@ def test_foreground_retry_requires_new_frame_and_verified_label():
                 views.append(images[0])
                 return [Answer("foreground", "predicate", probability=0.1 if len(views) == 1 else score)]
 
-        async def request(*args, **kwargs):
+        async def request(key, kind, timeout, **kwargs):
+            if kind == "live.verifyWindow":
+                return {"status": proof}
             return {"status": "dock"}
 
         async def capture():
@@ -730,3 +734,6 @@ def test_foreground_retry_requires_new_frame_and_verified_label():
 
     assert asyncio.run(run(0.95))
     assert not asyncio.run(run(0.3))
+    assert asyncio.run(run(0.7058, "visible_focused"))
+    assert not asyncio.run(run(0.7058, "focus_changed"))
+    assert not asyncio.run(run(0.1, "visible_focused"))

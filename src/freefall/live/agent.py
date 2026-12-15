@@ -478,6 +478,14 @@ class LiveAgent:
                           file=sys.stderr, flush=True)
                     if answer.probability is not None and 0.75 <= answer.probability <= 1:
                         break
+                    if (attempt and self.s.mode == "drive" and "live.window" in self.s.capabilities
+                            and answer.probability is not None and 0.5 <= answer.probability < 0.75):
+                        key = "window_" + uuid.uuid4().hex
+                        proof = await self.s.request(key, "live.verifyWindow", 1.5, query_id=key)
+                        verified = (proof or {}).get("status") == "visible_focused"
+                        print(f"Live foreground native_verified={verified}", file=sys.stderr, flush=True)
+                        if verified:
+                            break
                     if not attempt:
                         after = max(frame.t + 0.35, self.s.clock.now())
                         newer = await self.s.ring.wait_for(lambda f: f.t > after, timeout=2)

@@ -425,6 +425,40 @@ public final class ClientSession {
 
     private var launching: Task<Void, Never>?
 
+    static func visibleFocus(expected: pid_t, focused: pid_t, window: CGRect,
+                             display: CGRect, visible: [CGRect]) -> Bool {
+        guard expected > 0, expected == focused, !window.isEmpty,
+              display.contains(CGPoint(x: window.midX, y: window.midY)) else { return false }
+        return visible.contains { bounds in
+            let overlap = bounds.intersection(window)
+            return !overlap.isNull && overlap.width * overlap.height >= 0.9 * window.width * window.height
+        }
+    }
+
+    private func verifyLiveWindow(_ key: String) {
+        func reply(_ status: String) {
+            send("live.focusResult", ["query_id": key, "status": status])
+        }
+        guard !stopped, live?.provider?.hasPrefix("local:") == true, config.mode == .drive,
+              let app = expectedApp, Apps.frontmost == app, !app.isTerminated else {
+            reply("focus_changed")
+            return
+        }
+        let pid = app.processIdentifier
+        let display = CGDisplayBounds(config.capture.displayID)
+        work.async { [weak self] in
+            let window = AXNode.application(pid: pid).node(kAXFocusedWindowAttribute)
+            let visible = ScreenCapturer.windowBounds(pid: pid).map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
+            let verified = Self.visibleFocus(expected: pid, focused: window?.pid ?? 0,
+                                              window: window?.frame ?? .zero, display: display, visible: visible)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let ok = verified && !self.stopped && self.expectedApp == app && Apps.frontmost == app && !app.isTerminated
+                self.send("live.focusResult", ["query_id": key, "status": ok ? "visible_focused" : "unverified"])
+            }
+        }
+    }
+
     private func openLiveApp(_ name: String, query: String, restore: Bool) {
         func reply(_ status: String) {
             send("live.appResult", ["query_id": query, "status": status])
@@ -525,6 +559,10 @@ public final class ClientSession {
             }
         case EventType.axQuery:
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
+        case "live.verifyWindow":
+            if let data = try? env.payload([String: String].self), let key = data["query_id"] {
+                verifyLiveWindow(key)
+            }
         case "live.prepareInput":
             if let data = try? env.payload([String: String].self), let key = data["query_id"],
                let text = data["text"], !stopped, live != nil {

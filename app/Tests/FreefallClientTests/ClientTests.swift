@@ -556,3 +556,17 @@ import Testing
     #expect(!InputFocus.addressField(bundle: "com.openai.chat", identifier: "commandBarTextField", label: ""))
     #expect(!InputFocus().permits(.type(text: "https://youtube.com"), executor: Executor(mode: .dryRun)))
 }
+
+@Test func foregroundProofRequiresSameVisibleWindowOnCapturedDisplay() {
+    let display = CGRect(x: 0, y: 0, width: 1200, height: 900)
+    let window = CGRect(x: 20, y: 80, width: 800, height: 600)
+    func verified(_ pid: pid_t, _ rect: CGRect, _ visible: [CGRect]) -> Bool {
+        ClientSession.visibleFocus(expected: 42, focused: pid, window: rect, display: display, visible: visible)
+    }
+    #expect(verified(42, window, [window]))
+    #expect(!verified(43, window, [window]))
+    #expect(!verified(42, window, []))
+    #expect(!verified(42, window, [window.offsetBy(dx: 500, dy: 0)]))
+    let other = window.offsetBy(dx: 1200, dy: 0)
+    #expect(!verified(42, other, [other]))
+}
