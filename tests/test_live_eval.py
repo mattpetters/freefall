@@ -225,3 +225,28 @@ def test_fake_planner_does_not_fake_live_speech():
     assert bench_live.selection("live", cfg, "local", "fake:fixture") == ("openai-compatible:parakeet", "local:custom:qwen4")
     assert bench_live.selection("planner", cfg, "local", "fake:fixture")[0].startswith("fake:")
     assert bench_live.selection("planner", cfg, "local", "custom:qwen4")[0] == "openai-compatible:parakeet"
+
+
+def test_bench_stops_when_the_screen_locks(monkeypatch, tmp_path):
+    """Not one slow failure per remaining run. The failed row is kept."""
+    import asyncio
+    from types import SimpleNamespace
+
+    async def nothing(self):
+        self.server = SimpleNamespace(close=lambda: None)
+
+    async def locked(self, *a, **kw):
+        raise bench_live.ScreenLocked("the screen is locked")
+
+    monkeypatch.setattr(bench_live.Bench, "start_brain", nothing)
+    monkeypatch.setattr(bench_live.Bench, "run_one", locked)
+    monkeypatch.setattr(bench_live.subprocess, "run", lambda *a, **kw: None)
+    wav = tmp_path / "r.wav"
+    import wave
+
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(24000), w.writeframes(synth("hello"))
+    args = SimpleNamespace(freefall=str(wav), fixture=str(wav), out_dir=str(tmp_path / "out"), wav=str(wav), live_provider="local",
+                           planner="custom:qwen4", decider=None, modes="live,planner", runs=5, timeout=1, pause=0, json=None)
+    assert asyncio.run(bench_live.bench_live(args, Config())) == 3
+    assert len((tmp_path / "out/results.jsonl").read_text().splitlines()) == 1
