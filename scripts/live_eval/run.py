@@ -57,6 +57,14 @@ def kokoro(cache: Path):
 
 
 # --------------------------------------------------------------------- one trial
+def require_unlocked() -> None:
+    """Behind the lock screen nothing is captured and Accessibility reads nothing."""
+    import Quartz  # here too, because an arm may have an older freefall.bench_live
+
+    if (Quartz.CGSessionCopyCurrentDictionary() or {}).get("CGSSessionScreenIsLocked"):
+        raise RuntimeError("the screen is locked: unlock this Mac and run again")
+
+
 def scrub(url: str) -> str:
     return url.split("?")[0].rsplit("@", 1)[-1]
 
@@ -115,12 +123,15 @@ async def one(spec: dict, out: Path) -> dict:
     try:
         for _ in range(60):
             await asyncio.sleep(0.25)
+            require_unlocked()
             if await client("read", "--id", "chosen-label") == "Nothing chosen":
                 break
         else:
             raise RuntimeError("FixtureApp did not come up (is Accessibility on for this terminal?)")
         await bench.start_brain()
         proc, s, fh = await bench.client_up(out / "client.log")
+        if scenarios.PLAYBACK in trial.requires and "live.playback.v1" not in s.capabilities:
+            return run | {"anchors": tl["anchors"], "unsupported": "this client cannot send app audio"}
         guard = await assert_private(s)
         watchdog = asyncio.create_task(guard_watchdog(s, guard))
 
@@ -174,9 +185,13 @@ async def one(spec: dict, out: Path) -> dict:
             while not stop.is_set():
                 i += 1
                 await asyncio.sleep(max(0.0, base + i * CHUNK_S - time.monotonic()))
+                first_sample = base_us / 1e6 + (i - 1) * CHUNK_S
                 for channel, pcm in tl["pcm"].items():
                     chunk = pcm[(i - 1) * step:i * step]
-                    s.media(HEADER.pack(kinds[channel], s.clock.now(), i) + chunk + b"\0" * (step - len(chunk)))
+                    # docs/live-contracts.md: app audio is stamped at its first sample. So is
+                    # the microphone if the client promises it, else at the time of sending.
+                    timed = channel != "mic" or "live.timedMedia.v1" in s.capabilities
+                    s.media(HEADER.pack(kinds[channel], first_sample if timed else s.clock.now(), i) + chunk + b"\0" * (step - len(chunk)))
 
         async def injections():
             for item in sorted(tl["inject"], key=lambda x: x["at_us"]):
@@ -205,6 +220,7 @@ async def one(spec: dict, out: Path) -> dict:
             await asyncio.sleep(0.05)
         stop.set()
         await asyncio.gather(*jobs)
+        require_unlocked()  # a lock during the trial is not a missed target
         run["ax"] = {i: await client("read", "--id", i) for i in ["chosen-label"]}
         run["stderr_errors"] = list(s.live.metrics.errors) if s.live else []
         run["guard"] = {"passed": guard.passed, "held": guard.held, "blocked": guard.blocked}
@@ -315,6 +331,7 @@ def cmd_run(args) -> int:
         for seed in parse_seeds(args.seeds):
             for family in args.families:
                 for arm in order(arms, n):
+                    require_unlocked()  # the rows so far are already saved
                     d = out / f"{family}-{seed}-{arm['name']}"
                     d.mkdir()
                     spec = {**arm, "family": family, "seed": seed, "fixture": str(fixture), "clips": str(Path(args.clips).resolve()),
