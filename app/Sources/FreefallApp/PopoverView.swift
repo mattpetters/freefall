@@ -120,9 +120,20 @@ struct PopoverView: View {
         }
     }
 
+    /// Which inputs are open, with one button that ends Live and the microphone.
+    var inputs: some View {
+        HStack(spacing: 8) {
+            Text("Using: " + state.activeInputs.joined(separator: ", ")).font(T.caption).foregroundStyle(P.ink2).lineLimit(2)
+            Spacer()
+            Button("Stop") { state.stopInputs() }.buttonStyle(LinkButton(color: P.cutaway))
+                .accessibilityLabel("Stop Live and the microphone")
+        }
+    }
+
     var mode: some View {
         VStack(alignment: .leading, spacing: 7) {
             liveToggle.padding(.bottom, 3)
+            if state.live || state.listening { inputs }
             ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent)
             if state.effectiveMode == .background {
                 Menu {

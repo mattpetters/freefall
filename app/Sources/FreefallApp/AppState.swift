@@ -82,6 +82,11 @@ final class AppState: ObservableObject {
     var liveProvider: String {
         LiveProviders.forApp(defaults.string(forKey: "liveProvider"), localModel: BrainLaunch.provider(named: provider).isServer)
     }
+    /// Experimental local Live paths chosen for the current provider.
+    @Published private(set) var liveSettings = LiveSettings()
+    /// What the brain of this session was told and what it confirmed.
+    @Published private(set) var liveLink = LiveSettingsLink()
+    private var offRetried = false
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
     /// The first-run dry run: nil = not run, else what happened.
@@ -118,6 +123,7 @@ final class AppState: ObservableObject {
         onboarded = d.bool(forKey: "onboarded")
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         tasks = HistoryStore.load()
+        liveSettings = .load(provider: provider, from: d)
     }
 
     var providerSpec: String { BrainLaunch.spec(provider: provider, model: model) }
@@ -183,6 +189,8 @@ final class AppState: ObservableObject {
         defaults.set(saved ?? transport, forKey: "liveProvider")
         serverModels = []
         serverNote = nil
+        liveSettings = .load(provider: name, from: defaults)
+        applyLiveSettings()
     }
 
     /// Ask the server which models it has; picks the first when none is chosen.
@@ -318,6 +326,7 @@ final class AppState: ObservableObject {
         s.events.connected = { [weak self, weak s] _ in
             guard let self, let s, self.session === s else { return }
             self.status = .connected
+            self.applyLiveSettings()  // before Live starts, so nothing runs that is off here
             let queued = self.pendingText
             self.pendingText.removeAll()
             queued.forEach { self.session?.sendText($0) }
@@ -352,6 +361,95 @@ final class AppState: ObservableObject {
         status = .connecting
         session = s
         s.start()
+        listenForLiveSettings(s)
+    }
+
+    // MARK: - Experimental local Live paths
+
+    /// The brain's settings report goes to the link, everything else to the session.
+    func listenForLiveSettings(_ s: ClientSession) {
+        liveLink = LiveSettingsLink()
+        let forward = s.connection.onEvent
+        s.connection.onEvent = { [weak self, weak s] env in
+            guard env.type == LiveSettingsRequest.event else { forward?(env); return }
+            guard let self, let s, self.session === s,
+                  let report = try? env.payload(LiveSettingsReport.self) else { return }
+            self.liveLink.receive(report)
+            if self.liveLink.unconfirmedOff.isEmpty { self.offRetried = false }
+            self.applyLiveSettings()
+        }
+    }
+
+    var liveContext: LiveContext {
+        // An open session keeps the address and target it started with.
+        LiveContext(localBrain: BrainLaunch.localEndpoint(session?.config.brainURL.absoluteString ?? brainURL) != nil,
+                    localLive: liveProvider == LiveProviders.local || liveProvider.hasPrefix(LiveProviders.local + ":"),
+                    target: session.map(\.config.targetApp) ?? (effectiveMode == .background ? backgroundTarget : nil))
+    }
+
+    func liveStatus(_ f: LiveFeature) -> LiveFeatureStatus {
+        liveLink.status(f, liveSettings, in: liveContext, connected: status == .connected)
+    }
+
+    /// Open inputs now. App sound counts only when the brain reports it.
+    var activeInputs: [String] {
+        let connected = status == .connected && session != nil
+        // A report says nothing about a connection that is gone.
+        return (connected ? liveLink : LiveSettingsLink()).inputs(microphone: live || listening, screen: connected, appName: Self.appName)
+    }
+
+    static func appName(_ bundleID: String) -> String { Apps.find(bundleID)?.localizedName ?? bundleID }
+
+    func setLiveFeature(_ f: LiveFeature, _ on: Bool) {
+        liveSettings.set(f, on, target: liveContext.target)
+        liveSettings.save(provider: provider, to: defaults)
+        applyLiveSettings()
+    }
+
+    /// Rollback: every experiment off for this provider. Live itself goes on.
+    func turnOffExperiments() {
+        liveSettings = LiveSettings()
+        liveSettings.save(provider: provider, to: defaults)
+        applyLiveSettings()
+    }
+
+    /// Stop control: ends Live, push to talk and any running action. The app
+    /// keeps showing the screen to the brain while it is connected, as before.
+    func stopInputs() {
+        stopListening(cancel: true)
+        stop()
+        setLive(false)
+    }
+
+    /// Tell the brain what may run. Does nothing for a brain that never sent a report.
+    private func applyLiveSettings() {
+        guard let s = session, status == .connected, let request = liveLink.request(liveSettings, in: liveContext),
+              let data = try? JSONValue.from(request) else { return }
+        s.connection.send(Envelope(type: LiveSettingsRequest.event, session: s.sessionID, ts: s.clock.now(), data: data))
+        guard !liveLink.unconfirmedOff.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak s] in
+            guard let self, let s, self.session === s, self.liveLink.sent == request,
+                  !self.liveLink.unconfirmedOff.isEmpty else { return }
+            self.forceOff()
+        }
+    }
+
+    /// The brain did not confirm that a feature ended. Ending the session (and
+    /// our own brain) ends its work and memory. If that fails too, stay off.
+    private func forceOff() {
+        setLive(false)
+        guard offRetried else {
+            offRetried = true
+            brainSettingsChanged()
+            return
+        }
+        offRetried = false
+        session?.close()
+        session = nil
+        let why = "The brain did not confirm that an experiment stopped, so Freefall disconnected."
+        brainNote = why
+        status = .unreachable(why)
+        DispatchQueue.global().async { [brain] in brain.stop() }  // only stops a brain this app started
     }
 
     func ask(_ text: String) {
