@@ -32,11 +32,16 @@ from .contracts import (MEDIA_RATE, AudioRef, Clock, ContractError, Header, Inte
 NOISE = re.compile(r"^\W*$|^\s*[\[(].*[\])]\s*$")  # "", "...", "[BLANK_AUDIO]", "(music)"
 NOISE_S = 1.5  # this much sound without a word is noise, not a slow start
 MAX_WAITING = 3  # ended utterances not yet understood
+MAX_EVENTS = 256  # unread events, over a minute of constant talk
 MAX_TEXT = 4000  # contract limit. Twenty seconds of speech is far shorter.
 
 _STOP = r"(?:stop|halt|abort|cancel|never ?mind)(?: (?:stop|it|that|this|now|right now|please|everything|scrolling))*"
 _WHOLE_STOP = re.compile(rf"(?:(?:ok|okay|hey|oh|please|no|wait|actually) )*{_STOP}")
-_RETRACTION = re.compile(rf".*\b(?:actually|wait|no) {_STOP}")
+_ACTUALLY_STOP = re.compile(rf".*\bactually {_STOP}")
+_ENDS_IN_STOP = re.compile(rf"(?:.* )?{_STOP}")
+# "Click no cancel" without punctuation: a retraction or a button name? "With no stop" is clear.
+_MAYBE_STOP = re.compile(rf".*\b(?:wait|(?<!with )(?<!is )(?<!has )(?<!have )(?<!want )(?<!there's )no) {_STOP}")
+_BREAK = re.compile(r"((?:[,.!?;:…–—]|\s-+\s|--)+)")
 # Reversible commands that nothing needs to follow. "Open Google" or "search for" can
 # still grow, and closing or deleting deserves the long wait, so neither belongs here.
 _AMOUNT = r"(?: (?:a bit|a little|a little bit|more|again))*"
@@ -57,8 +62,35 @@ def is_stop(text: str) -> bool:
 
 
 def retracts(text: str) -> bool:
-    """The utterance takes itself back: "scroll... actually stop"."""
-    return _RETRACTION.fullmatch(_words(text)) is not None
+    """The utterance takes itself back: "scroll... actually stop", "scroll down, no, stop".
+
+    "No" and "wait" need a break in the transcript. "A route with no stop" is a request.
+    """
+    if text.rstrip().endswith("?"):
+        return False
+    if _ACTUALLY_STOP.fullmatch(_words(text)):
+        return True
+    parts = _BREAK.split(text)  # clause, break, clause, ...
+    for i in range(2, len(parts), 2):
+        rest = _words(" ".join(parts[i::2]))
+        if _WHOLE_STOP.fullmatch(rest) and (parts[i - 1].strip() != "," or rest.startswith("wait ")
+                                            or _words(parts[i - 2]).split(" ")[-1] in {"no", "wait"}):
+            return True
+    return False
+
+
+def unclear(text: str) -> bool:
+    """It may or may not end in a stop, so it must be asked about and not acted on."""
+    return _MAYBE_STOP.fullmatch(_words(text)) is not None
+
+
+def stands_alone(text: str) -> bool:
+    """Speech right after an early close that starts a request of its own ("open mail"), unlike
+    "to the bottom". Deleting, closing or sending is left out: those keep the words before them."""
+    words = [w for w in _words(text).split(" ") if w not in {"please", "now", "and", "then", "ok", "okay"}]
+    return complete_command(text) or (len(words) > 1 and words[0] in {
+        "open", "launch", "click", "press", "type", "search", "find", "show", "go", "switch", "select",
+        "highlight", "play", "scroll", "zoom"})
 
 
 def complete_command(text: str) -> bool:
@@ -103,6 +135,9 @@ class _Utterance:
     stable: str = ""
     tried_t: int = -1  # voice_t of the last decode made during a pause
     fast_text: str = ""  # complete command, heard up to the current pause
+    tail: bool = False  # the rest of a cut sentence: listen for a stop, never a command
+    voiced: bool = True  # a tail opens before we know whether the user goes on
+    lead: str = ""  # what was said just before, closed early
     ended: bool = False
     task: asyncio.Task | None = None
 
@@ -143,8 +178,9 @@ class LocalSpeechStream:
         self._partial_t = 0  # when the last partial came back
         self._live: dict[int, _Utterance] = {}
         self._open: _Utterance | None = None
-        self._cut_t: int | None = None  # when speech was last cut off midway
-        self._skipping = False  # hearing the rest of a cut utterance
+        # An utterance closed early: its text and when that stops mattering. Speech that starts
+        # before then continues it. Empty text: the sentence was dropped, so the rest is a tail.
+        self._lead: tuple[str, int] | None = None
         self._order = asyncio.Lock()
 
     # ------------------------------------------------------------------ state
@@ -166,8 +202,9 @@ class LocalSpeechStream:
         if generation <= self._generation:
             return
         self._generation = generation
-        self._cancel_all(list(self._live.values()), "stale")
+        dropped = list(self._live.values())
         self._cut()
+        self._cancel_all(dropped, "stale")
 
     async def events(self) -> AsyncIterator[SpeechUpdate | Interruption | Loss]:
         while (ev := await self._q.get()) is not None:
@@ -203,9 +240,10 @@ class LocalSpeechStream:
                 self._ref = ref
                 self._lost(Span(start_us=min(old.header.span.end_us, span.start_us), end_us=span.start_us),
                            LossReason.DISCONTINUITY)
-                if self._open:  # "don't | delete it": the missing part could change the meaning
-                    self._unheard(self._open, "gap")
+                broken = self._open
                 self._cut()
+                if broken:  # "don't | delete it": the missing part could change the meaning
+                    self._unheard(broken, "gap")
         self._ref, self._end_us = ref, span.end_us
         self._t += self._us(pcm)
         for ev in self.vad.feed(pcm):
@@ -218,19 +256,20 @@ class LocalSpeechStream:
 
     # -------------------------------------------------------------- utterances
     def _started(self, ev: VADEvent) -> None:
-        self.vad.hangover_ms = self.long_ms
-        # Speech that goes on after a cut is the tail of a sentence. "Don't | delete it"
-        # must not become "delete it".
-        self._skipping = self._cut_t is not None and self._t - self._cut_t < self.long_ms * 1000
-        self._cut_t = None
-        if self._skipping:
-            return
-        self._last_id += 1
         voiced = self._us(ev.pcm) - int(ev.silent_ms * 1000)
-        u = _Utterance(self._last_id, self._generation, max(0, self._end_us - voiced), self._end_us, self._t)
+        u = self._new(voiced)
+        lead, self._lead = self._lead, None
+        if lead and self._t - voiced < lead[1]:
+            u.lead, u.tail = lead[0], not lead[0]
+        self._sync(u)
+
+    def _new(self, voiced_us: int = 0) -> _Utterance:
+        self.vad.hangover_ms = self.long_ms
+        self._last_id += 1
+        u = _Utterance(self._last_id, self._generation, max(0, self._end_us - voiced_us), self._end_us, self._t)
         self._partial_t = self._t
         self._open = self._live[u.id] = u
-        self._sync(u)
+        return u
 
     def _speaking(self, ev: VADEvent) -> None:
         u = self._open
@@ -239,10 +278,15 @@ class LocalSpeechStream:
         if ev.voiced:
             u.end_us, u.voice_t = max(u.end_us, self._end_us), self._t
             u.fast_text = ""
-            u.held = True
+            u.held = u.voiced = True
             self.vad.hangover_ms = self.long_ms
             self._sync(u)
         resting = ev.silent_ms >= self.pause_ms
+        if not u.voiced:
+            if resting and u.held:
+                u.held = False
+                self._sync(u)
+            return
         if resting:
             due = u.tried_t != u.voice_t  # once per pause
         else:
@@ -278,30 +322,36 @@ class LocalSpeechStream:
         self._sync(u)
         # "Stop" may be the start of "stop the music". Wait for a pause or a second decode.
         settled = text if still or _words(stable) == _words(text) else ""
-        if retracts(settled) or (is_stop(settled) and self._working(u)):
+        if self._stops(u, settled):
             self._spoken_stop(u, quiet=still)
             return
-        if not whole:
-            return  # only the tail was decoded: enough to hear a stop, not to prepare or finish
-        if still and complete_command(text):
+        if u.tail or not whole:
+            return  # enough to hear a stop, not to prepare or finish
+        if still and complete_command(self._full(u, text)):
             u.fast_text = text
             self.vad.hangover_ms = self.short_ms
         if grew:
-            self._send(u, SpeechState.STABLE, stable)
+            self._send(u, SpeechState.STABLE, self._full(u, stable))
         else:
-            self._send(u, SpeechState.PROVISIONAL, text)
+            self._send(u, SpeechState.PROVISIONAL, self._full(u, text))
 
     def _ended(self, ev: VADEvent) -> None:
-        u, self._open = self._open, None
-        self._skipping = False
-        if ev.reason == "limit":
-            self._cut_t = self._t
+        u = self._open
         if u is None:
             return
+        if not u.voiced:  # cut, and then the user said nothing more
+            self._open = None
+            del self._live[u.id]
+            self._sync(u)
+            return
         if ev.reason == "limit":
+            self._cut()  # first, so the pause has no hole
             self._lost(self._span(u), LossReason.CAPACITY)
             self._cancel(u, "too_long")
             return
+        self._open = None
+        if u.fast_text:
+            self._lead = (self._full(u, u.fast_text), self._t + self.long_ms * 1000)
         u.ended = True
         waiting = [x for x in self._live.values() if x.ended]
         if len(waiting) > MAX_WAITING:
@@ -328,9 +378,16 @@ class LocalSpeechStream:
                 return
             u.words = u.held = True
             self._sync(u)
-            if retracts(text) or (is_stop(text) and self._working(u)):
+            if self._stops(u, text):
                 self._spoken_stop(u, quiet=True)
                 return
+            if u.tail:
+                self._cancel(u, "tail")
+                return
+            if u.lead and _words(text) in {"please", "thanks", "thank you"}:
+                self._cancel(u, "courtesy")  # "scroll down... please" must not scroll twice
+                return
+            text = self._full(u, text)
             try:
                 ok = await self.directed(text)
             except Exception:
@@ -345,7 +402,7 @@ class LocalSpeechStream:
                 self._confirm(u, InterruptKind.CORRECTION)
             self._final_generation = self._generation
             self._sync(u)
-            self._send(u, SpeechState.FINAL, text, directed=True, complete=not _dangling(text))
+            self._send(u, SpeechState.FINAL, text, directed=True, complete=not (_dangling(text) or unclear(text)))
             self.outcomes["final"] += 1
             self.endpoints.append(Endpoint(f"utt:{u.id:x}", silence_ms, (perf_counter() - t0) * 1000))
 
@@ -356,11 +413,24 @@ class LocalSpeechStream:
     def _working(self, u: _Utterance) -> bool:
         return self.busy() or any(x.id < u.id for x in self._live.values())
 
+    def _full(self, u: _Utterance, text: str) -> str:
+        """The whole sentence when u continues one that was closed early: "stop" + "the music"."""
+        return text if not u.lead or not text or stands_alone(text) else f"{u.lead.rstrip(' .,!…')} {text}"
+
+    def _stops(self, u: _Utterance, text: str) -> bool:
+        if not text:
+            return False
+        if u.tail:  # nothing here can become a command, so any closing stop phrase counts
+            return self._working(u) and _ENDS_IN_STOP.fullmatch(_words(text)) is not None
+        return (retracts(text) or (is_stop(text) and (self._working(u) or bool(u.lead)))
+                or (bool(u.lead) and is_stop(self._full(u, text))))
+
     def _spoken_stop(self, u: _Utterance, quiet: bool) -> None:
-        """Stop what came before u. Anything said after it still counts."""
+        """Stop what came before u. What follows a quiet stop still counts, joined to it if needed."""
         if self._open is u:
-            if quiet:
+            if quiet and not u.tail:
                 self._open = None
+                self._lead = (self._full(u, u.text), self._t + self.long_ms * 1000)
                 self.vad.reset()
             else:
                 self._cut()
@@ -373,9 +443,17 @@ class LocalSpeechStream:
         self._cancel(u, reason)
 
     def _cut(self) -> None:
-        if self._open or self._skipping:
-            self._cut_t = self._t
-        self._open, self._skipping = None, False
+        """Give up on the open sentence. "Don't | delete it" must not become "delete it", so
+        the rest is a tail until the user is quiet for long_ms. The caller cancels the old one."""
+        if self._open:
+            self._open.ended = True
+            self.decoder.drop_partial()
+            u = self._new()
+            u.tail, u.voiced = True, False
+            self.vad.resume()
+            return
+        if self._lead:
+            self._lead = ("", self._lead[1])
         self.vad.reset()
 
     def _cancel_all(self, utterances: list[_Utterance], reason: str) -> None:
@@ -399,24 +477,50 @@ class LocalSpeechStream:
     def _span(self, u: _Utterance) -> Span:
         return Span(start_us=min(u.start_us, u.end_us), end_us=u.end_us)
 
-    def _header(self, u: _Utterance) -> Header:
+    def _put(self, ev: SpeechUpdate | Interruption | Loss) -> None:
+        if self._q.qsize() >= MAX_EVENTS:
+            self._shed(ev.span if isinstance(ev, Loss) else ev.header.span)
+        self._q.put_nowait(ev)
+
+    def _shed(self, span: Span) -> None:
+        """Nobody is reading. Drop early text first. If that is not enough, drop everything and
+        advance the generation, so no command or stop in the backlog is silently skipped over."""
+        old = [self._q.get_nowait() for _ in range(self._q.qsize())]
+        keep = [e for e in old if not (isinstance(e, SpeechUpdate)
+                                       and e.state in (SpeechState.PROVISIONAL, SpeechState.STABLE))]
+        stuck = len(keep) > MAX_EVENTS // 2
+        if stuck:
+            keep = []
+            self._generation += 1
+        for e in keep:
+            self._q.put_nowait(e)
+        self._q.put_nowait(Loss(session=self.session, source=Source.MIC, span=span, count=len(old) - len(keep),
+                                reason=LossReason.QUEUE_FULL))
+        if stuck:
+            self._q.put_nowait(Interruption(header=self._header(span), generation=self._generation,
+                                            state=InterruptState.CONFIRMED, kind=InterruptKind.STOP))
+            if self.paused:
+                self._q.put_nowait(Interruption(header=self._header(span), generation=self._generation,
+                                                state=InterruptState.SUSPECTED))
+
+    def _header(self, span: Span) -> Header:
         self._seq += 1
         ref = self._ref
         assert ref is not None  # an utterance exists only after audio
         chunk_us = ref.samples * 1_000_000 // ref.rate  # the VAD decides per chunk
-        return Header(session=self.session, source=Source.MIC, seq=self._seq, span=self._span(u),
+        return Header(session=self.session, source=Source.MIC, seq=self._seq, span=span,
                       uncertainty_us=ref.header.uncertainty_us + chunk_us, basis=ref.header.basis,
                       received_us=self.clock.now_us())
 
     def _send(self, u: _Utterance, state: SpeechState, text: str = "", **extra) -> None:
         if state is not SpeechState.CANCELLED:  # a cancelled utterance keeps the generation it belonged to
             u.generation = self._generation
-        self._q.put_nowait(SpeechUpdate(header=self._header(u), utterance_id=f"utt:{u.id:x}",
-                                        generation=u.generation, state=state, text=text, **extra))
+        self._put(SpeechUpdate(header=self._header(self._span(u)), utterance_id=f"utt:{u.id:x}",
+                               generation=u.generation, state=state, text=text[:MAX_TEXT], **extra))
 
     def _interruption(self, u: _Utterance, state: InterruptState, kind=InterruptKind.UNKNOWN) -> None:
         self._suspected = state is InterruptState.SUSPECTED
-        self._q.put_nowait(Interruption(header=self._header(u), generation=self._generation, state=state, kind=kind))
+        self._put(Interruption(header=self._header(self._span(u)), generation=self._generation, state=state, kind=kind))
 
     def _confirm(self, u: _Utterance, kind: InterruptKind) -> None:
         self._generation += 1
@@ -429,4 +533,4 @@ class LocalSpeechStream:
             self._interruption(u, InterruptState.SUSPECTED if self.paused else InterruptState.DISMISSED)
 
     def _lost(self, span: Span, reason: LossReason) -> None:
-        self._q.put_nowait(Loss(session=self.session, source=Source.MIC, span=span, count=1, reason=reason))
+        self._put(Loss(session=self.session, source=Source.MIC, span=span, count=1, reason=reason))

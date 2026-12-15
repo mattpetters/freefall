@@ -11,7 +11,9 @@ import pytest
 
 from freefall.audio.stt import OpenAITranscription, RollingDecoder
 from freefall.live import contracts as c
-from freefall.live.speech import LocalSpeechStream, _dangling, complete_command, is_stop, retracts
+from freefall.live import speech as speech_module
+from freefall.live.speech import (LocalSpeechStream, _dangling, complete_command, is_stop, retracts, stands_alone,
+                                  unclear)
 from live_fixtures import FakeClock
 
 RATE, STEP = 24_000, 20
@@ -45,6 +47,8 @@ class World:
             if isinstance(ev, c.SpeechUpdate) and ev.state == "final":
                 self.working = True
                 self.paused_at_final.append(self.speech.paused)
+            elif isinstance(ev, c.Interruption) and ev.kind == "stop":
+                self.working = False
 
     @property
     def updates(self):
@@ -420,8 +424,168 @@ def test_the_tail_of_a_cut_sentence_is_never_a_command():
         await w.settle()
         return w.ends()
 
-    assert run(too_long()) == [("cancelled", ""), ("final", "go back")]
-    assert run(button()) == [("cancelled", "")]
+    # the cut sentence, then its tail
+    assert run(too_long()) == [("cancelled", ""), ("cancelled", ""), ("final", "go back")]
+    assert run(button()) == [("cancelled", ""), ("cancelled", "")]
+
+
+@pytest.mark.parametrize("gap,stop", [(0, "actually stop"), (400, "stop"), (0, "the file stop")])
+def test_stop_right_after_the_length_cap_is_heard_and_never_unpaused(gap, stop):
+    async def go():
+        w = World(busy=True, max_utterance_s=2.0)
+        await w.say("one two three four five six seven eight")
+        while "capacity" not in w.losses():
+            await w.say("nine")
+        assert w.speech.paused and w.speech.generation == 0  # no hole at the cut
+        await w.quiet(gap)
+        for word in stop.split():
+            await w.say(word)
+            assert w.speech.paused
+        spoken = w.now
+        while w.speech.generation == 0:
+            await w.quiet(STEP)
+        delay = w.now - spoken
+        await w.quiet(1200)
+        await w.settle()
+        return w, delay
+
+    w, delay = run(go())
+    assert ("confirmed", "stop", 1) in w.interrupts() and delay <= 300
+    assert not any(state == "final" for state, _ in w.ends()) and not w.speech.paused
+    assert w.speech.outcomes["too_long"] == 1 and w.speech.outcomes["stop"] == 1
+
+
+def test_speech_soon_after_a_button_stop_is_reported_not_silently_lost():
+    async def go():
+        w = World()
+        await w.say("do not")
+        w.speech.set_generation(1)
+        await w.quiet(500)
+        assert not w.speech.paused  # the user went quiet
+        await w.say("scroll down")
+        assert w.speech.paused
+        await w.quiet(1200)
+        await w.say("go back")
+        await w.quiet(1200)
+        await w.settle()
+        return w
+
+    w = run(go())
+    assert w.speech.outcomes == {"stale": 1, "tail": 1, "final": 1}
+    assert w.ends() == [("cancelled", ""), ("cancelled", ""), ("final", "go back")]
+
+
+def test_silence_after_a_cut_adds_nothing():
+    async def go():
+        w = World()
+        await w.say("do not")
+        w.speech.set_generation(1)
+        await w.quiet(1200)
+        await w.settle()
+        return w
+
+    w = run(go())
+    assert w.speech.outcomes == {"stale": 1} and not w.speech.paused and not w.speech._live
+
+
+@pytest.mark.parametrize("text,complete", [
+    ("find a route with no stop", True), ("click no cancel", False), ("scroll down wait stop", False)])
+@pytest.mark.parametrize("busy", [True, False])
+def test_a_request_ending_in_no_stop_is_kept(text, complete, busy):
+    async def go():
+        w = World(busy=busy)
+        await w.say(text)
+        await w.quiet(1200)
+        await w.settle()
+        return w
+
+    w = run(go())
+    assert w.ends() == [("final", text)] and w.updates[-1].complete is complete
+    assert w.current(w.updates[-1]) is complete  # an unclear one is asked about, not acted on
+    assert not any(kind == "stop" for _, kind, _ in w.interrupts())
+
+
+@pytest.mark.parametrize("first,gap,rest,last", [
+    ("stop", 200, "the music", "stop the music"),
+    ("scroll down", 360, "to the bottom", "scroll down to the bottom"),
+    ("scroll down", 360, "delete it", "scroll down delete it"),  # never a bare "delete it"
+    ("scroll down", 360, "go back", "go back"),
+    ("stop", 200, "open mail", "open mail"),
+])
+def test_speech_after_an_early_close_is_not_a_command_of_its_own(first, gap, rest, last):
+    async def go():
+        w = World(busy=first == "stop")
+        await w.say(first)
+        await w.quiet(gap)
+        await w.say(rest)
+        await w.quiet(1200)
+        await w.settle()
+        return w
+
+    w = run(go())
+    start = [("cancelled", "")] if first == "stop" else [("final", first)]
+    assert w.ends() == [*start, ("final", last)] and w.current(w.updates[-1])
+    if last != rest:
+        assert all(u.text != rest and not rest.startswith(u.text or "-") for u in w.updates)
+
+
+@pytest.mark.parametrize("first,rest,outcomes", [
+    ("stop", "it please", {"stop": 2}), ("scroll down", "please", {"final": 1, "courtesy": 1}),
+    ("scroll down", "stop", {"final": 1, "stop": 1})])
+def test_short_words_after_an_early_close(first, rest, outcomes):
+    async def go():
+        w = World(busy=first == "stop")
+        await w.say(first)
+        await w.quiet(360)
+        w.working = w.working and first == "stop"  # the scroll is already done
+        await w.say(rest)
+        await w.quiet(1200)
+        await w.settle()
+        return w.speech.outcomes
+
+    assert run(go()) == outcomes
+
+
+def test_button_stop_between_a_command_and_its_continuation():
+    async def go():
+        w = World()
+        await w.say("scroll down")
+        await w.quiet(360)
+        w.speech.set_generation(w.speech.generation + 1)
+        await w.say("to the bottom")
+        await w.quiet(1200)
+        await w.settle()
+        return w.ends()
+
+    assert run(go()) == [("final", "scroll down"), ("cancelled", "")]
+
+
+def test_unread_events_are_bounded(monkeypatch):
+    monkeypatch.setattr(speech_module, "MAX_EVENTS", 20)
+
+    async def go(text, times):
+        w = World()
+        w.reader.cancel()
+        most = 0
+        for _ in range(times):
+            await w.say(text)
+            await w.quiet(400)
+            most = max(most, w.speech._q.qsize())
+            await w.quiet(500)
+        await w.settle()
+        left = [w.speech._q.get_nowait() for _ in range(w.speech._q.qsize())]
+        return w, most, left
+
+    # Early text goes first. The command survives.
+    w, most, left = run(go(" ".join(f"w{i}" for i in range(50)), 1))
+    assert most <= 20 and left[-1].state == "final" and w.speech.generation == 0
+    assert "queue_full" in [e.reason for e in left if isinstance(e, c.Loss)]
+    # A dead reader: the backlog goes, and every command in it is stale.
+    w, most, left = run(go("open mail", 20))
+    assert most <= 20 and len(left) <= 20
+    finals = [e for e in left if isinstance(e, c.SpeechUpdate) and e.state == "final"]
+    assert sum(e.generation == w.speech.generation for e in finals) <= 1
+    assert any(isinstance(e, c.Interruption) and e.kind == "stop" for e in left)
 
 
 def test_unheard_speech_ends_earlier_work():
@@ -488,8 +652,8 @@ def test_lost_audio_inside_a_sentence_drops_it_and_its_tail():
         return w
 
     w = run(go())
-    assert w.losses() == ["discontinuity"] * 2 and w.speech.outcomes == {"gap": 1, "final": 1}
-    assert w.ends() == [("cancelled", ""), ("final", "go back")]
+    assert w.losses() == ["discontinuity"] * 2 and w.speech.outcomes == {"gap": 1, "tail": 1, "final": 1}
+    assert w.ends() == [("cancelled", ""), ("cancelled", ""), ("final", "go back")]
 
 
 def test_capture_time_comes_from_the_reference_and_survives_jitter():
@@ -557,8 +721,14 @@ def test_phrase_rules():
         assert is_stop(t), t
     for t in ("stop the music", "don't stop", "click the stop button", "bus stop", ""):
         assert not is_stop(t) and not retracts(t), t
-    for t in ("Scroll… actually stop.", "open settings, no, never mind"):
+    for t in ("Scroll… actually stop.", "scroll actually stop", "open settings, no, never mind", "scroll down. No stop!",
+              "scroll down, wait stop", "Scroll down. Stop."):
         assert retracts(t), t
+    for t in ("find a route with no stop", "Find a route, no stop.", "click no cancel", "scroll down wait stop",
+              "Did it actually stop?", "book a non-stop"):
+        assert not retracts(t), t
+    assert unclear("click no cancel") and unclear("scroll down wait stop") and not unclear("a route with no stop")
+    assert stands_alone("then open mail") and not stands_alone("to the bottom") and not stands_alone("delete it")
     for t in ("Scroll down.", "scroll down a little more please", "Go back", "next tab"):
         assert complete_command(t), t
     for t in ("scroll", "scroll down and", "scroll down...", "scroll down to the end", "go back to", "play", "delete it"):

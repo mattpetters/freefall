@@ -78,6 +78,11 @@ class EnergyVAD:
         self._buf = bytearray()
         self._pre = []
 
+    def resume(self) -> None:
+        """Start a new utterance now, without waiting for an onset: the speaker was cut midway."""
+        self.reset()
+        self._active = True
+
     def absorb(self, pcm: bytes) -> None:
         """The open utterance was noise: raise the floor to its level, so only
         something clearly louder opens the next one. Quiet lowers it again."""
