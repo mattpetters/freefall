@@ -127,7 +127,9 @@ Live mode keeps one realtime multimodal model connected: it hears you continuous
 - **Tools.** `act` runs command lines, `find` resolves a described target from the target app's accessibility tree first and falls back to a grounding model, `check` asks the decision model whether something is done, `say` shows text in the speech bubble, and `task` hands longer multi-step work to the regular planner.
 - **Same safety.** Every action goes through the same gate as the rest of Freefall: risk check, confirmation for sends and deletes, dry-run, Background and Drive modes, and Esc twice. Raw coordinates are only accepted near something `find` returned.
 - **Privacy.** With a target app set, only that app is captured and read: accessibility lookups read the target app only, password field values are never read, and anything outside the target app's windows is masked out of the frames.
-- **Providers.** `live_provider` in `freefall.toml`: `gemini-live:<model>` (default) or `openai-realtime:<model>`. `qwen:<model>` (Qwen Omni realtime) is experimental and untested: the CLI can use it, the app never offers it. `fake:fixture` runs offline for tests.
+- **Local.** `live_provider = "local"` runs Live on your own servers with no key: `stt` hears you (for example Parakeet on an MLX server), `provider` sees the screen and picks the tools, and `decider` checks risk. The app uses it by itself when the selected model is a local server.
+- **Marks.** Ask "where is...", "circle..." or "point at...": `draw` puts circles, boxes, arrows, underlines and labels on your screen. Drawing never clicks or types.
+- **Cloud providers.** `gemini-live:<model>` (default for cloud models) or `openai-realtime:<model>`. `qwen:<model>` (Qwen Omni realtime) is experimental and untested: the CLI can use it, the app never offers it. `fake:fixture` runs offline for tests.
 
 Turn it on with **Live** in the app's popover, or headless with `app/build/freefall-client connect --target-app FixtureApp --mode background --live`. `freefall bench live` compares Live mode with the planner loop on `FixtureApp`.
 

@@ -61,6 +61,8 @@ class Found:
     ms: float
     score: float = 1.0
     role: str = ""
+    w: int = 0  # element size in frame pixels, 0 when only a point is known
+    h: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -203,7 +205,7 @@ class Resolver:
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
         return Found(
             int(c["x"] + c["w"] / 2), int(c["y"] + c["h"] / 2), describe(c), via,
-            (time.perf_counter() - t0) * 1000, score, c.get("role", ""),
+            (time.perf_counter() - t0) * 1000, score, c.get("role", ""), int(c["w"]), int(c["h"]),
         )
 
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:

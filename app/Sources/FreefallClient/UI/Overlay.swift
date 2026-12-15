@@ -116,19 +116,60 @@ struct InkView: View {
     let origin: CGPoint
     var body: some View {
         let r = ink.rect.offsetBy(dx: -origin.x, dy: -origin.y)
-        Group {
+        let pen = StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round)
+        ZStack {
             switch ink.shape {
-            case "circle":
-                Circle().stroke(ink.color, lineWidth: 2.5).frame(width: r.width, height: r.height)
+            case "circle":  // around the element, not through it
+                Ellipse().path(in: r.insetBy(dx: -max(8, r.width * 0.12), dy: -max(8, r.height * 0.2))).stroke(ink.color, style: pen)
+            case "box":
+                RoundedRectangle(cornerRadius: 8).path(in: r.insetBy(dx: -6, dy: -6)).stroke(ink.color, style: pen)
+            case "arrow":
+                Self.arrow(to: r).stroke(ink.color, style: pen)
+            case "underline":
+                Path { p in
+                    p.move(to: CGPoint(x: r.minX, y: r.maxY + 4))
+                    p.addLine(to: CGPoint(x: r.maxX, y: r.maxY + 4))
+                }.stroke(ink.color, style: pen)
             case "text":
-                Text(ink.text ?? "").font(Theme.Typography.headline).foregroundStyle(ink.color)
+                EmptyView()
             default:
-                RoundedRectangle(cornerRadius: 6).stroke(ink.color, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                    .frame(width: r.width, height: r.height)
+                RoundedRectangle(cornerRadius: 6).path(in: r).stroke(ink.color, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            }
+            if let t = ink.text, !t.isEmpty {
+                Text(t).font(Theme.Typography.headline).foregroundStyle(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Capsule().fill(ink.color))
+                    .fixedSize()
+                    .position(Self.labelPoint(shape: ink.shape, r))
             }
         }
-        .position(x: r.midX, y: r.midY)
+        .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
         .allowsHitTesting(false)
+    }
+
+    /// Where an arrow starts: below and left of its element.
+    /// ponytail: runs off screen for elements in the bottom 100 pt; flip upward if that shows up.
+    static func tail(_ r: CGRect) -> CGPoint { CGPoint(x: max(24, r.minX - 90), y: r.maxY + 80) }
+
+    static func arrow(to r: CGRect) -> Path {
+        let from = tail(r), tip = CGPoint(x: r.minX + min(r.width * 0.2, 12), y: r.maxY + 4)
+        let a = atan2(tip.y - from.y, tip.x - from.x)
+        return Path { p in
+            p.move(to: from)
+            p.addLine(to: tip)
+            for side in [a + .pi * 0.82, a - .pi * 0.82] {
+                p.move(to: tip)
+                p.addLine(to: CGPoint(x: tip.x + 18 * cos(side), y: tip.y + 18 * sin(side)))
+            }
+        }
+    }
+
+    static func labelPoint(shape: String, _ r: CGRect) -> CGPoint {
+        switch shape {
+        case "text": return CGPoint(x: r.midX, y: r.midY)
+        case "arrow": return CGPoint(x: tail(r).x, y: tail(r).y + 18)
+        default: return CGPoint(x: r.midX, y: r.minY > 60 ? r.minY - 34 : r.maxY + 34)
+        }
     }
 }
 

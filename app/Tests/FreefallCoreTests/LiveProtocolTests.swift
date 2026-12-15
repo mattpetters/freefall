@@ -25,7 +25,7 @@ import Testing
             try envelope(#"{"type":"live.state","id":"e1","ts":1,"data":\#(data)}"#).payload(LiveState.self).detail
         }
         #expect(try detail(#"{"on":true,"provider":"gemini-live:gemini-4-live","fps":1.0}"#) == "gemini-4-live · 1 fps")
-        #expect(try detail(#"{"on":false,"provider":"gemini-live:gemini-4-live","error":"Live is cloud-only: no Gemini API key"}"#) == "Live is cloud-only: no Gemini API key")
+        #expect(try detail(#"{"on":false,"provider":"gemini-live:gemini-4-live","error":"Live needs a Gemini API key"}"#) == "Live needs a Gemini API key")
         #expect(try detail(#"{"on":false,"provider":"gemini-live:gemini-4-live"}"#) == nil)  // a normal stop
     }
 
@@ -49,6 +49,13 @@ import Testing
         #expect(LiveProviders.forApp(nil) == LiveProviders.appDefault)
         #expect(LiveProviders.forApp("openai-realtime:gpt-realtime-2.1") == "openai-realtime:gpt-realtime-2.1")
         #expect(LiveProviders.forApp("gemini-live:gemini-4-live") == "gemini-live:gemini-4-live")
+    }
+
+    @Test func aLocalModelGetsLocalLiveWithNoKey() {
+        #expect(LiveProviders.forApp(nil, localModel: true) == "local")
+        #expect(LiveProviders.forApp("fake:fixture", localModel: true) == "local")
+        #expect(LiveProviders.forApp("gemini-live:gemini-4-live", localModel: true) == "gemini-live:gemini-4-live")  // a saved choice wins
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Custom server", liveProvider: "local") == ["FREEFALL_CUSTOM_API_KEY", "OPENAI_API_KEY"])
     }
 
     @Test func sessionCreateAdvertisesLiveCapabilities() throws {

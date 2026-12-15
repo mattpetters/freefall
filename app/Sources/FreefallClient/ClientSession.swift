@@ -449,7 +449,9 @@ public final class ClientSession {
     }
 
     func ink(_ i: InkDraw) {
-        guard let o = overlay, let m = latest else { return }
+        guard let o = overlay else { return }
+        if i.shape == "clear" { o.model.ink.removeAll(); return }
+        guard let m = latest else { return }
         let x = i.params["x"]?.double ?? 0, y = i.params["y"]?.double ?? 0
         let w = i.params["w"]?.double ?? i.params["r"].map { ($0.double ?? 10) * 2 } ?? 40
         let h = i.params["h"]?.double ?? w

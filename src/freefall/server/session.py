@@ -48,7 +48,7 @@ def live_start_error(exc):
     """Why Live did not start, in at most 40 characters (the buddy label's limit)."""
     if m := re.match(r"no (\w+) API key", str(exc)):
         name = {"openai": "OpenAI"}.get(m[1].lower(), m[1])
-        return f"Live is cloud-only: no {name} API key"
+        return f"Live needs {'an' if name[0] in 'AEIOU' else 'a'} {name} API key"
     return "cannot start the live session"
 
 
@@ -479,9 +479,10 @@ class Session:
             await self.emit("live.state", on=False, provider=spec, error=why)
             raise LiveStartError(why) from exc
         grounder = None
-        if cfg.grounder:
+        grounder_spec = getattr(backend, "grounder", "") or cfg.grounder
+        if grounder_spec:
             try:
-                grounder = ProviderGrounder(cfg.grounder, cfg)
+                grounder = ProviderGrounder(grounder_spec, cfg)
             except Exception:
                 grounder = None
         ax = self.ax_query if "ax.query" in self.capabilities else None
