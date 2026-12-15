@@ -379,7 +379,7 @@ final class AppState: ObservableObject {
     func setLive(_ on: Bool) {
         if on == live { return }
         if !on { endLive(notify: true); return }
-        if listening { stopListening() }
+        if listening { stopListening(cancel: true) }
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
         mic.onChunk = { [weak self] c in
             DispatchQueue.main.async {
@@ -430,12 +430,12 @@ final class AppState: ObservableObject {
         }
     }
 
-    func stopListening() {
+    func stopListening(cancel: Bool = false) {
         guard listening, !live else { return }
         mic.stop()
         listening = false
-        session?.endAudio()
-        overlay.model.set(state: .thinking)
+        session?.endAudio(cancel: cancel)
+        overlay.model.set(state: cancel ? .idle : .thinking)
     }
 
     // MARK: - Task bookkeeping

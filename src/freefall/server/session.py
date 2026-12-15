@@ -277,14 +277,20 @@ class Session:
                             }
                         )
             case "input.audio.end":
-                if (
-                    not self.audio
-                    or self.transcription
-                    and not self.transcription.done()
-                ):
-                    raise ValueError("missing audio or busy")
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio)))
+                # Always consume this recording, including on cancellation or
+                # overlap. Otherwise the next utterance inherits old audio.
+                pcm = bytes(self.audio)
                 self.audio.clear()
+                if d.get("cancel") is True or self.live is not None:
+                    return
+                if self.transcription and not self.transcription.done():
+                    if pcm:
+                        await self.emit("error", code="audio", message="Still transcribing the previous recording")
+                    return
+                if not pcm:
+                    await self.emit("computer.label.updated", label=self.status)
+                    return
+                self.transcription = asyncio.create_task(self.listen(pcm))
             case "input.text.append":
                 await self.start(d["text"])
             case "client.state":

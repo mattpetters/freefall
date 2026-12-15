@@ -771,3 +771,29 @@ def test_terminal_focus_failure_stops_remaining_tools_and_inference():
         assert [m["tool_call_id"] for m in b.history if m["role"] == "tool"] == ["1", "2"]
 
     asyncio.run(run())
+
+
+def test_push_to_talk_handoff_and_duplicate_end_do_not_submit_stale_audio():
+    async def run():
+        s, _ = local_session()
+        events = []
+
+        async def record(kind, **data):
+            events.append(kind)
+
+        s.emit = record
+        end = json.dumps({"type": "input.audio.end", "data": {}})
+        await s.receive(end)
+        assert events == ["computer.label.updated"]
+        s.audio.extend(b"recording")
+        await s.receive(json.dumps({"type": "input.audio.end", "data": {"cancel": True}}))
+        assert not s.audio and s.transcription is None
+        s.transcription = asyncio.create_task(asyncio.sleep(60))
+        await s.receive(end)
+        assert "error" not in events
+        s.audio.extend(b"overlap")
+        await s.receive(end)
+        assert events[-1] == "error" and not s.audio
+        await s.close()
+
+    asyncio.run(run())

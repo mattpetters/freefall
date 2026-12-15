@@ -67,7 +67,6 @@ class Hub:
                     reason = {
                         "invalid frame kind or sequence": "Screen frames arrived out of order",
                         "busy, stop the active task first": "Stop the current task before starting another",
-                        "missing audio or busy": "No audio or transcription still running",
                         "invalid or oversized PCM16": "Audio recording too long or invalid",
                         "invalid PCM16": "Invalid microphone audio",
                         "empty task": "Task text was empty",

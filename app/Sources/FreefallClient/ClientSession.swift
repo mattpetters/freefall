@@ -282,7 +282,9 @@ public final class ClientSession {
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
     }
 
-    public func endAudio() { connection.send(Envelope(type: EventType.inputAudioEnd, session: sessionID, ts: clock.now(), data: [:])) }
+    public func endAudio(cancel: Bool = false) {
+        send(EventType.inputAudioEnd, ["cancel": cancel])
+    }
 
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
 
