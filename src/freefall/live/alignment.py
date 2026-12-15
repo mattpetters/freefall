@@ -144,14 +144,16 @@ def sample_span(ref: AudioRef, start: int, end: int) -> Span:
 class AudioAligner:
     """Times PCM chunks by counting samples, anchored to their mapped stamps.
 
-    Counting removes the jitter of single stamps. `stamp_at_end` is True for
-    today's client, which stamps a chunk when it sends it, and False when the
-    client promises `live.timedMedia.v1` (time of the first sample).
+    Counting removes the jitter of single stamps. Playback chunks always carry
+    the time of their first sample. Microphone chunks do so only when the client
+    promises `live.timedMedia.v1`: pass `stamp_at_end=False` then. Today's
+    client stamps them when it sends them, which is the default.
     """
 
-    def __init__(self, session: str, source: Source, *, rate: int = MEDIA_RATE, stamp_at_end: bool = True,
+    def __init__(self, session: str, source: Source, *, rate: int = MEDIA_RATE, stamp_at_end: bool | None = None,
                  gap_us: int = 200_000):
-        self.session, self.source, self.rate, self.stamp_at_end = session, source, rate, stamp_at_end
+        self.session, self.source, self.rate = session, source, rate
+        self.stamp_at_end = source is not Source.PLAYBACK if stamp_at_end is None else stamp_at_end
         # A sample counter is one more foreign clock: the mapped stamp plays
         # the part of the arrival time. The stamps bring their own base error.
         self._clock = OffsetMapper(clock="samples", basis=Basis.SAMPLES, base_uncertainty_us=0,

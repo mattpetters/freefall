@@ -110,7 +110,7 @@ def test_counting_samples_removes_stamp_jitter():
 
 
 def test_dropped_chunks_restart_the_count_and_report_the_hole():
-    a = AudioAligner("s", c.Source.PLAYBACK)
+    a = AudioAligner("s", c.Source.MIC)
     for i in (1, 2):
         a.place(i, N, at(i * CHUNK), i * CHUNK)
     loss, ref = a.place(6, N, at(6 * CHUNK), 6 * CHUNK)
@@ -145,7 +145,23 @@ def test_missing_stamps_use_the_count_then_arrival_time():
     assert ref.header.basis is c.Basis.SAMPLES and ref.header.span.end_us == S + 2 * CHUNK
 
 
-def test_first_sample_stamps():
-    a = AudioAligner("s", c.Source.PLAYBACK, stamp_at_end=False)
+@pytest.mark.parametrize("a", [
+    AudioAligner("s", c.Source.PLAYBACK), AudioAligner("s", c.Source.MIC, stamp_at_end=False)])
+def test_first_sample_stamps(a):
     ref, = a.place(1, N, at(S), S + 2 * CHUNK)
     assert ref.header.span == c.Span(start_us=S, end_us=S + CHUNK)
+
+
+@pytest.mark.parametrize("hole", [5 * MS, 50 * MS, 199 * MS])
+def test_one_skipped_playback_number_reports_and_reanchors_a_short_hole(hole):
+    """The app skips one number when capture loses audio, however little."""
+    a = AudioAligner("s", c.Source.PLAYBACK)
+    for i in range(10):
+        a.place(i + 1, N, at(S + i * CHUNK), 3 * S)
+    start = S + 10 * CHUNK + hole
+    loss, ref = a.place(12, N, at(start), 3 * S)
+    assert (loss.source, loss.count, loss.reason) == (c.Source.PLAYBACK, 1, c.LossReason.SEQUENCE_GAP)
+    assert loss.span == c.Span(start_us=S + 10 * CHUNK, end_us=start)
+    assert ref.first_sample == 0 and ref.header.span.start_us == start
+    ref, = a.place(13, N, at(start + CHUNK), 3 * S)  # and stays on the new anchor
+    assert ref.first_sample == N and ref.header.span.start_us == start + CHUNK
