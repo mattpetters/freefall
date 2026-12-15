@@ -578,6 +578,14 @@ class LiveAgent:
         self.metrics.decisions += 1
         p = answer.probability
         print(f"Live visual focus submit={submit} url={url} p={p}", file=sys.stderr, flush=True)
+        if (submit and url and self.expected_app and self.s.mode == "drive"
+                and "live.window" in self.s.capabilities and p is not None and 0.5 <= p < 0.75):
+            key = "submit_" + uuid.uuid4().hex
+            proof = await self.s.request(key, "live.verifyWindow", 1.5, query_id=key, submit="yes")
+            matched = (proof or {}).get("status") == "url_matched"
+            print(f"Live submit native_verified={matched}", file=sys.stderr, flush=True)
+            if matched:
+                return None
         if p is None or not 0.75 <= p <= 1:
             return "Could not verify the intended field visually"
         return None
@@ -590,7 +598,7 @@ class LiveAgent:
         done: list[str] = []
         async with self.act_lock:
             if self.input_error:
-                return {"ok": False, "error": self.input_error}
+                return {"ok": False, "error": self.input_error, "terminal": True}
             if self.restore_after_turn and not await self.s.ring.wait_first(8):
                 return {"ok": False, "error": "Dia has no visible window"}
             for line in lines[:12]:
@@ -611,7 +619,7 @@ class LiveAgent:
                     if err:
                         self.input_error = err
                         print(f"Live blocked input: {err}", file=sys.stderr, flush=True)
-                        return {"ok": False, "done": done, "error": err}
+                        return {"ok": False, "done": done, "error": err, "terminal": True}
                 out = await self.s.live_act([resolved])
                 status = out[-1] if out else "no result"
                 done.append(status)

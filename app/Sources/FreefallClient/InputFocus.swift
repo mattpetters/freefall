@@ -40,6 +40,15 @@ final class InputFocus {
         return "ready"
     }
 
+    /// Read-only corroboration. permits repeats the check immediately before Return.
+    func matchesPendingURL(pid: pid_t) -> Bool {
+        guard pendingSubmit, navigation, let field, field.pid == pid,
+              let expected, !expected.isEmpty, ProcessInfo.processInfo.systemUptime - preparedAt < 15,
+              let now = AXNode.application(pid: pid).focused, !now.isSecure,
+              CFEqual(now.element, field.element), now.value == expected else { return false }
+        return true
+    }
+
     func permits(_ command: Command, executor: Executor) -> Bool {
         switch command {
         case .type(let text):

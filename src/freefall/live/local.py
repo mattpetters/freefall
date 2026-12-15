@@ -289,8 +289,15 @@ class LocalLiveBackend:
                     break
                 drew = drew or only_draw
                 self.history.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
+                blocked = None
                 for c in calls:
-                    self.history.append({"role": "tool", "tool_call_id": c.get("id", ""), "content": json.dumps(await self._call(c))})
+                    result = await self._call(c) if blocked is None else {"ok": False, "error": "turn stopped"}
+                    self.history.append({"role": "tool", "tool_call_id": c.get("id", ""), "content": json.dumps(result)})
+                    if result.get("terminal"):
+                        blocked = result["error"]
+                if blocked is not None:
+                    await self.q.put(LiveEvent("notice", text=blocked))
+                    break
             await self.q.put(LiveEvent("turn_complete"))
         except asyncio.CancelledError:
             raise

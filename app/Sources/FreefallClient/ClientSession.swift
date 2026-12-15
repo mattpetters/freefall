@@ -435,7 +435,7 @@ public final class ClientSession {
         }
     }
 
-    private func verifyLiveWindow(_ key: String) {
+    private func verifyLiveWindow(_ key: String, submit: Bool) {
         func reply(_ status: String) {
             send("live.focusResult", ["query_id": key, "status": status])
         }
@@ -447,14 +447,15 @@ public final class ClientSession {
         let pid = app.processIdentifier
         let display = CGDisplayBounds(config.capture.displayID)
         work.async { [weak self] in
+            let fieldMatches = !submit || self?.inputFocus.matchesPendingURL(pid: pid) == true
             let window = AXNode.application(pid: pid).node(kAXFocusedWindowAttribute)
             let visible = ScreenCapturer.windowBounds(pid: pid).map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
             let verified = Self.visibleFocus(expected: pid, focused: window?.pid ?? 0,
                                               window: window?.frame ?? .zero, display: display, visible: visible)
             DispatchQueue.main.async {
                 guard let self else { return }
-                let ok = verified && !self.stopped && self.expectedApp == app && Apps.frontmost == app && !app.isTerminated
-                self.send("live.focusResult", ["query_id": key, "status": ok ? "visible_focused" : "unverified"])
+                let ok = fieldMatches && verified && !self.stopped && self.expectedApp == app && Apps.frontmost == app && !app.isTerminated
+                self.send("live.focusResult", ["query_id": key, "status": ok ? (submit ? "url_matched" : "visible_focused") : "unverified"])
             }
         }
     }
@@ -561,7 +562,7 @@ public final class ClientSession {
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
         case "live.verifyWindow":
             if let data = try? env.payload([String: String].self), let key = data["query_id"] {
-                verifyLiveWindow(key)
+                verifyLiveWindow(key, submit: data["submit"] == "yes")
             }
         case "live.prepareInput":
             if let data = try? env.payload([String: String].self), let key = data["query_id"],

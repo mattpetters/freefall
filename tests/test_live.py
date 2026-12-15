@@ -614,7 +614,7 @@ def test_live_verification_blocks_wrong_field_low_confidence_and_submit():
     from freefall.audio.stt import FakeSTT
     from freefall.decide.base import Answer
 
-    async def run(status, scores):
+    async def run(status, scores, proof=None):
         s, _ = local_session()
         s.mode = "drive"
         s.capabilities.add("live.focus")
@@ -627,6 +627,9 @@ def test_live_verification_blocks_wrong_field_low_confidence_and_submit():
                 return [Answer("focus", "predicate", probability=scores.pop(0))]
 
         async def request(key, kind, timeout, **data):
+            if kind == "live.verifyWindow":
+                assert data["submit"] == "yes"
+                return {"status": proof}
             assert kind == "live.prepareInput" and data["navigation"] == "yes"
             return {"status": status}
 
@@ -636,6 +639,9 @@ def test_live_verification_blocks_wrong_field_low_confidence_and_submit():
 
         s.request, s.live_act = request, act
         agent = LiveAgent(s, b, None, Visual())
+        if proof:
+            agent.expected_app = "Dia"
+            s.capabilities.add("live.window")
         async def capture():
             for _ in range(2):
                 await asyncio.sleep(0.16)
@@ -645,9 +651,12 @@ def test_live_verification_blocks_wrong_field_low_confidence_and_submit():
             agent.tool_act(['type "youtube.com/results?search_query=example"', "press enter"]), capture()
         )
         assert not scores
-        assert not output["ok"]
+        assert output["ok"] == (proof == "url_matched")
+        assert output["ok"] or output["terminal"]
         return calls
 
+    assert len(asyncio.run(run("ready", [0.8187, 0.696], "url_matched"))) == 2
+    assert len(asyncio.run(run("ready", [0.8187, 0.696], "unverified"))) == 1
     assert asyncio.run(run("address_bar_required", [])) == []
     assert asyncio.run(run("ready", [0.1])) == []
     assert asyncio.run(run("ready", [0.95, 0.2])) == ['type "youtube.com/results?search_query=example"']
@@ -737,3 +746,28 @@ def test_foreground_retry_requires_new_frame_and_verified_label():
     assert asyncio.run(run(0.7058, "visible_focused"))
     assert not asyncio.run(run(0.7058, "focus_changed"))
     assert not asyncio.run(run(0.1, "visible_focused"))
+
+
+def test_terminal_focus_failure_stops_remaining_tools_and_inference():
+    from freefall.live.local import LocalLiveBackend
+    from freefall.audio.stt import FakeSTT
+
+    async def run():
+        calls = []
+
+        async def chat(*args):
+            calls.append("chat")
+            return {"choices": [{"message": {"tool_calls": [{"id": "1"}, {"id": "2"}]}}]}
+
+        async def blocked(call):
+            calls.append(call["id"])
+            return {"ok": False, "terminal": True, "error": "focus lost"}
+
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(""), chat=chat)
+        b._call = blocked
+        await b._run_turn()
+        assert calls == ["chat", "1"]
+        assert [b.q.get_nowait().kind for _ in range(3)] == ["usage", "notice", "turn_complete"]
+        assert [m["tool_call_id"] for m in b.history if m["role"] == "tool"] == ["1", "2"]
+
+    asyncio.run(run())
