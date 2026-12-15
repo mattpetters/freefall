@@ -869,3 +869,39 @@ def test_live_clarification_is_scoped_and_expires():
         await b.close()
 
     asyncio.run(run())
+
+
+def test_local_multistep_request_survives_pause_and_router_timeout(monkeypatch):
+    from freefall.audio.stt import FakeSTT
+    from freefall.live import cues
+    from freefall.live.local import LocalLiveBackend
+
+    request = "Pull up Linear and show the latest issues in wine-n-gear"
+
+    async def run():
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT(request))
+        b.cues_enabled = True
+        attempts = []
+
+        async def route(backend, text, cue):
+            attempts.append(text)
+            if len(attempts) == 1:
+                raise TimeoutError
+            return {"kind": "now", "app": "Linear", "playback": False}
+
+        monkeypatch.setattr(cues, "route", route)
+        for chunk in (tone(1.2), silence(0.68), tone(2.0), silence(0.92)):
+            for i in range(0, len(chunk), 1920):
+                await b.send_audio(chunk[i:i+1920], 24000)
+        await asyncio.gather(*b.jobs)
+        assert attempts == [request, request]
+        events = [b.q.get_nowait() for _ in range(b.q.qsize())]
+        assert [e.text for e in events if e.kind == "transcript_in"] == [request]
+        assert events[-1].args["app"] == "Linear"
+        attempts.clear()
+        await b._heard(bytes(200000), utterance_id=0)
+        assert attempts == [request] and b.pending_question() == request
+        assert b.q.get_nowait().kind == "notice" and b.q.empty()
+        await b.close()
+
+    asyncio.run(run())

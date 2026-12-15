@@ -31,7 +31,10 @@ from .base import LiveEvent, Usage, resample_pcm16
 RATE = 24_000
 NOISE = re.compile(r"^\W*$|^\s*[\[(].*[\])]\s*$")  # "", "...", "[BLANK_AUDIO]", "(music)"
 MAX_ROUNDS = 6
-LOCAL_NOTE = """\nYour final reply is shown as a caption: one short plain sentence, no markdown. If speech is not meant for you, reply with nothing."""
+LOCAL_NOTE = """\nYour final reply is shown as a caption: one short plain sentence, no markdown. If speech is not meant for you, reply with nothing.
+For a request to show a list in an app, verify the workspace or project and the requested ordering
+from the screen. Navigate using visible controls. Leave the results visible and do not edit records.
+Opening the app alone does not complete a request to show specific results."""
 
 
 class LocalLiveBackend:
@@ -57,7 +60,7 @@ class LocalLiveBackend:
         if (config.decider.split(":")[0] in {"jev", "typesafe"}
                 and is_loopback(config.base_url("typesafe") or "")):
             self.speech_filter = get_decider(config.decider, config)
-        self.vad = EnergyVAD(rate=RATE, hangover_ms=max(silence_ms or 0, 600))
+        self.vad = EnergyVAD(rate=RATE, hangover_ms=max(silence_ms or 0, 800))
         self.q: asyncio.Queue[LiveEvent] = asyncio.Queue()
         self.system = ""
         self.tools: list[dict] = []
@@ -72,6 +75,7 @@ class LocalLiveBackend:
         self.cue_timer = None
         self.generation = 0
         self.hearing = asyncio.Lock()
+        self.utterance_id = 0
         self.clarification: tuple[str, float] | None = None
 
     # ------------------------------------------------------------ LiveBackend
@@ -104,7 +108,8 @@ class LocalLiveBackend:
             elif ev.kind == "end":
                 await self.q.put(LiveEvent("activity", active=False))
                 print(f"Live utterance bytes={len(ev.pcm)}", file=sys.stderr, flush=True)
-                self._spawn(self._heard(ev.pcm, self.generation))
+                self.utterance_id += 1
+                self._spawn(self._heard(ev.pcm, self.generation, self.utterance_id))
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
         self.frame = frame
@@ -212,7 +217,7 @@ class LocalLiveBackend:
             self.q.put_nowait(LiveEvent("transcript_in", text=cue.action, final=True,
                                          args={"app": cue.app, "playback": cue.playback, "trigger": cue.sound}))
 
-    async def _heard(self, pcm: bytes, generation=None) -> None:
+    async def _heard(self, pcm: bytes, generation=None, utterance_id=None) -> None:
         async with self.hearing:
             if generation is None:
                 generation = self.generation
@@ -230,7 +235,24 @@ class LocalLiveBackend:
                 self._start_turn(text)
                 return
             try:
-                intent = await asyncio.wait_for(cues.route(self, text, self.cue), 10)
+                # Only the read-only classifier is safe to repeat. A later
+                # utterance gets priority over retrying a stale request.
+                if utterance_id is None:
+                    utterance_id = self.utterance_id
+                try:
+                    intent = await asyncio.wait_for(cues.route(self, text, self.cue), 5)
+                except TimeoutError:
+                    if generation != self.generation:
+                        return
+                    if utterance_id != self.utterance_id:
+                        self.clarification = (text[:400], asyncio.get_running_loop().time() + 15)
+                        print("Live intent timed out with follow-up queued", file=sys.stderr, flush=True)
+                        await self.q.put(LiveEvent("notice", text="I missed part of that. Please clarify if needed."))
+                        return
+                    print("Live intent timeout, retrying once", file=sys.stderr, flush=True)
+                    intent = await asyncio.wait_for(cues.route(self, text, self.cue), 7)
+                    if utterance_id != self.utterance_id:
+                        return
                 if generation != self.generation:
                     return
                 kind = intent["kind"]
@@ -258,6 +280,10 @@ class LocalLiveBackend:
                 if kind != "now":
                     raise ValueError("unclear request")
                 await self.q.put(LiveEvent("transcript_in", text=text, final=True, args=intent))
+            except TimeoutError:
+                if generation == self.generation:
+                    print("Live intent timeout after retry", file=sys.stderr, flush=True)
+                    await self.q.put(LiveEvent("notice", text="The local model timed out. Please try again."))
             except Exception as exc:
                 print(f"Live intent skipped: {type(exc).__name__}", file=sys.stderr, flush=True)
                 self.disarm("I couldn't verify that request. Please rephrase.")
