@@ -102,6 +102,7 @@ class LocalLiveBackend:
                 await self.q.put(LiveEvent("activity", active=True))
             elif ev.kind == "end":
                 await self.q.put(LiveEvent("activity", active=False))
+                print(f"Live utterance bytes={len(ev.pcm)}", file=sys.stderr, flush=True)
                 self._spawn(self._heard(ev.pcm, self.generation))
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
@@ -147,7 +148,10 @@ class LocalLiveBackend:
         )
         try:
             answer, = await asyncio.wait_for(self.speech_filter.decide([question], text=text), timeout=2)
-            accepted = answer.probability is not None and 0.7 <= answer.probability <= 1
+            # Borderline transcripts still need an explicit intent from the
+            # loopback router. Keep the stronger gate for unreviewed speech.
+            threshold = 0.5 if self.cues_enabled else 0.7
+            accepted = answer.probability is not None and threshold <= answer.probability <= 1
             print(f"Live speech accepted={accepted} p={answer.probability} ms={round(answer.latency_ms)}",
                   file=sys.stderr, flush=True)
             return accepted
@@ -214,6 +218,7 @@ class LocalLiveBackend:
                 if generation != self.generation:
                     return
                 kind = intent["kind"]
+                print(f"Live intent kind={kind}", file=sys.stderr, flush=True)
                 if kind == "ignore":
                     return
                 if kind == "cancel":

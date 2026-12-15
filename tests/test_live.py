@@ -651,3 +651,48 @@ def test_live_verification_blocks_wrong_field_low_confidence_and_submit():
     assert asyncio.run(run("address_bar_required", [])) == []
     assert asyncio.run(run("ready", [0.1])) == []
     assert asyncio.run(run("ready", [0.95, 0.2])) == ['type "youtube.com/results?search_query=example"']
+
+
+def test_live_disconnect_closes_without_sending_to_closed_socket():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+
+        async def closed_socket(*args, **kwargs):
+            raise AssertionError("sent during teardown")
+
+        s.emit = closed_socket
+        await s.close()
+        assert s.live is None
+
+    asyncio.run(run())
+
+
+def test_borderline_speech_requires_local_intent_review(monkeypatch):
+    from freefall.audio.stt import FakeSTT
+    from freefall.decide.base import Answer
+    from freefall.live import cues
+    from freefall.live.local import LocalLiveBackend
+
+    class Filter:
+        async def decide(self, questions, *, text):
+            return [Answer("addressed_to_agent", "predicate", probability=0.5622)]
+
+    async def run():
+        b = LocalLiveBackend("custom:qwen4", Config(), stt=FakeSTT("Show my calendar"))
+        b.speech_filter = Filter()
+        assert not await b._directed("Show my calendar")
+        b.cues_enabled = True
+        decisions = iter(["ignore", "now"])
+
+        async def route(*args):
+            return {"kind": next(decisions)}
+
+        monkeypatch.setattr(cues, "route", route)
+        await b._heard(bytes(96000))
+        assert b.q.empty() and b.turn is None
+        await b._heard(bytes(96000))
+        assert b.q.get_nowait().kind == "transcript_in"
+        await b.close()
+
+    asyncio.run(run())

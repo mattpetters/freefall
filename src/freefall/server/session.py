@@ -507,11 +507,12 @@ class Session:
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
         await self.label("Listening")
 
-    async def live_stop(self):
+    async def live_stop(self, *, notify=True):
         agent, self.live = self.live, None
         if agent is not None:
             await agent.close()
-            await self.emit("live.state", on=False, provider=agent.backend.name)
+            if notify:
+                await self.emit("live.state", on=False, provider=agent.backend.name)
 
     async def ax_query(self):
         """Actionable elements of the session's target app (only that app when
@@ -578,7 +579,7 @@ class Session:
 
     async def close(self):
         await self.stop(False)
-        await self.live_stop()
+        await self.live_stop(notify=False)
         if self.capture:
             self.capture.stop()
         self.tasks.close()

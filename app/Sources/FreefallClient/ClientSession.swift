@@ -100,8 +100,9 @@ public final class ClientSession {
             self.voice.play(m.payload)
         }
         connection.onClose = { [weak self] why in
-            self?.events.disconnected(why)
-            self?.close()
+            guard let self else { return }
+            self.events.disconnected(why)
+            self.close()
         }
         // Connect only after the takeover tap is installed in drive mode.
         let t = UserInputTap(clock: clock)

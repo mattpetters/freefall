@@ -53,6 +53,7 @@ final class AppState: ObservableObject {
                 active.close()
                 session = nil
                 status = .off
+                if live { connect() }
             }
         }
     }
@@ -94,6 +95,7 @@ final class AppState: ObservableObject {
     var pendingText: [String] = []
     var forcedMode: InputMode?
     var session: ClientSession?
+    private var recovery = LiveRecovery()
     let mic = MicStreamer()
     var audioSeq: UInt32 = 0
     var confirmStarted: [String: Date] = [:]
@@ -200,8 +202,24 @@ final class AppState: ObservableObject {
 
     // MARK: - Session
 
-    /// Start the local brain if needed (and allowed), then open the session.
+    private func recoverLive() {
+        guard live else { return }
+        guard let retry = recovery.next() else {
+            endLive(notify: false)
+            overlay.model.showError("Live disconnected. Turn Live on to retry.")
+            return
+        }
+        liveDetail = "Reconnecting"
+        NSLog("Freefall: Live reconnect in %.1fs", retry.delay)
+        DispatchQueue.main.asyncAfter(deadline: .now() + retry.delay) { [weak self] in
+            guard let self, self.live, self.recovery.current(retry.revision) else { return }
+            self.connect()
+        }
+    }
+
     func connect() {
+        recovery.invalidate()
+        if live { liveDetail = "Reconnecting" }
         session?.close()
         session = nil
         status = .connecting
@@ -228,6 +246,7 @@ final class AppState: ObservableObject {
                 self.brainNote = why
                 self.status = .unreachable(why)
                 self.failPending(why)
+                self.recoverLive()
             }
         }
     }
@@ -276,10 +295,13 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.status = .unreachable(why)
             self.failPending(why)
-            if self.live { self.endLive(notify: false) }
+            self.session = nil
+            if s.stopped { self.endLive(notify: false) }
+            else { self.recoverLive() }
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
+            if l.on { self.recovery.reset() }
             if !l.on && self.live { self.endLive(notify: false) }
             self.liveDetail = l.detail  // after endLive, which clears it and resets the buddy
             if let e = l.error { self.overlay.model.showError(e) }
@@ -346,6 +368,7 @@ final class AppState: ObservableObject {
 
     func stop() {
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
+        if live && status != .connected { endLive(notify: false) }
         session?.userStop()
     }
 
@@ -359,9 +382,12 @@ final class AppState: ObservableObject {
         if listening { stopListening() }
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
         mic.onChunk = { [weak self] c in
-            guard let self, self.live else { return }
-            self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
+            DispatchQueue.main.async {
+                guard let self, self.live, let session = self.session,
+                      session.live?.on == true, !session.stopped else { return }
+                self.audioSeq &+= 1
+                session.sendAudio(c, seq: self.audioSeq)
+            }
         }
         do { try mic.start() } catch {
             overlay.model.showError("Microphone unavailable")
@@ -375,6 +401,7 @@ final class AppState: ObservableObject {
 
     func endLive(notify: Bool) {
         guard live else { return }
+        recovery.reset()
         live = false
         liveDetail = nil
         mic.stop()
