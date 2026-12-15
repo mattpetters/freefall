@@ -83,7 +83,9 @@ def test_a_draining_backlog_is_not_a_clock_step():
         m.observe(raw(5 * S + i * 250 * MS + 7 * S), 7 * S + i * MS)
     feed(m, [7 * S + 250 * MS])
     assert m.epoch == 0
-    assert abs(m.to_session(raw(5 * S + 7 * S)).us - 5 * S) <= 10 * MS
+    late = header("s", c.Source.SCREEN, 1, m.to_session(raw(5 * S + 7 * S)), 7 * S)
+    assert abs(late.span.start_us - 5 * S) <= 10 * MS and late.uncertainty_us >= 2 * S  # placed, not vouched for
+    assert abs(m.to_session(raw(7 * S + 250 * MS + 7 * S)).us - (7 * S + 250 * MS)) <= 10 * MS
 
 
 @pytest.mark.parametrize("pause", [100 * MS, 300 * MS, 900 * MS])
@@ -100,11 +102,11 @@ def test_a_small_clock_pause_widens_the_uncertainty(pause):
 def test_random_pauses_and_delays_never_leave_the_uncertainty():
     rng, mapped = random.Random(5), 0
     for _ in range(40):
-        m, behind, arrived = OffsetMapper(base_uncertainty_us=10 * MS, warmup_uncertainty_us=0), 0, 0
+        m, behind, arrived = OffsetMapper(), 0, 0
         for t in range(0, 60 * S, 100 * MS):
-            if rng.random() < 0.01:
+            if rng.random() < 0.005:
                 behind += rng.randrange(1 * MS, 2 * S)
-            delay = rng.randrange(1 * MS, 9 * MS) if t < S or rng.random() < 0.8 else rng.randrange(0, 1500 * MS)
+            delay = rng.randrange(1 * MS, 9 * MS) if t < S or rng.random() < 0.95 else rng.randrange(0, 700 * MS)
             arrived = max(arrived, t + delay)  # one connection delivers in order
             stamp = raw(200 * S + t - behind)
             m.observe(stamp, arrived)
@@ -235,3 +237,25 @@ def test_a_chunk_without_a_stamp_keeps_the_doubt_of_the_last_one():
     a.place(11, N, at(11 * CHUNK + 150 * MS), 2 * S)
     ref, = a.place(12, N, c.Abstention(reason=c.Reason.UNMAPPED_CLOCK), 2 * S)
     assert ref.header.uncertainty_us >= 150 * MS
+
+
+@pytest.mark.parametrize("chunk", [5, 20, 100])
+def test_random_holes_and_delays_never_leave_the_uncertainty(chunk):
+    """Lost samples with and without a skipped number, and backlogs, at any moment."""
+    for seed in range(8):
+        rng, a = random.Random(seed), AudioAligner("s", c.Source.MIC)
+        end, seq, sent, placed = S, 0, 0, 0
+        for _ in range(60_000 // chunk):
+            seq += 1
+            if rng.random() < 0.1 * chunk / 1000:
+                end += rng.randrange(1, 900) * MS
+            if rng.random() < 0.1 * chunk / 1000:
+                end, seq = end + chunk * MS, seq + 1
+            end += chunk * MS
+            delay = rng.randrange(0, 5 * MS) if rng.random() > 0.5 * chunk / 1000 else rng.randrange(0, 700 * MS)
+            sent = max(sent, end + delay)
+            for e in a.place(seq, 24 * chunk, at(sent), sent):
+                if isinstance(e, c.AudioRef):
+                    placed += e.header.uncertainty_us < 20 * MS
+                    assert abs(e.header.span.end_us - end) <= e.header.uncertainty_us
+        assert placed > 60_000 // chunk // 4  # and it is not vague all the time

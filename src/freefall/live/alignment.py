@@ -34,18 +34,21 @@ class OffsetMapper:
     (today after JPEG encoding). It is an assumption to calibrate, not a
     measurement. `drift_ppm` is the largest rate difference expected.
 
-    A clock that paused or stepped back looks just like late delivery. Past
-    `jump_us` such stamps are unmapped until `confirm` of them agree. Below it
-    the mapped time assumes late delivery, and the uncertainty reaches up to the
-    arrival time, which covers a pause of any length. So a frame that arrives
-    300 ms late is placed well but vouched for only to 300 ms.
+    A clock that paused or stepped back looks just like late delivery. The
+    mapped time assumes late delivery, and the uncertainty reaches up to the
+    arrival time, which covers the pause too. So a frame that arrives 300 ms
+    late is placed well but vouched for only to 300 ms. When nothing but stamps
+    more than `jump_us` late has arrived for twice that long (and at least
+    `confirm` of them), the clock is taken to have stepped. Map each stamp right
+    after observing it: one never observed borrows its neighbor's bound.
 
-    Limit: a clock that leaps ahead by less than `jump_us` goes unseen while
-    delays hide it. The app and the brain both read monotonic clocks that cannot.
+    Limits: a delay that stays over `jump_us` for that long is taken for a
+    step, and a clock that leaps ahead by less than `jump_us` goes unseen while
+    delays hide it. The app's and the brain's monotonic clocks do not leap.
     """
 
     def __init__(self, *, clock: str = "client", basis: Basis = Basis.CLIENT, window_us: int = 30_000_000,
-                 base_uncertainty_us: int = 50_000, warmup_uncertainty_us: int = 100_000, warmup: int = 5,
+                 base_uncertainty_us: int = 50_000, warmup_uncertainty_us: int = RECEIPT_UNCERTAINTY_US, warmup: int = 5,
                  drift_ppm: int = 200, jump_us: int = 1_000_000, confirm: int = 4, reach_us: int = 5_000_000):
         self.clock, self.basis = clock, basis
         self.window_us, self.drift_ppm = window_us, drift_ppm
@@ -59,7 +62,7 @@ class OffsetMapper:
         self._buckets: deque[tuple[int, int, int]] = deque()  # (received bucket, smallest offset, its stamp)
         self._count = 0
         self._low = self._high = 0  # stamps this mapping has seen
-        self._recent: deque[tuple[int, int]] = deque(maxlen=64)  # latest accepted (stamp, offset)
+        self._recent: deque[tuple[int, int]] = deque(maxlen=64)  # latest (stamp, offset), suspects too
         self._suspects: list[tuple[int, int]] = []  # (stamp, received) that may belong to a stepped clock
 
     def reset(self) -> None:
@@ -70,11 +73,8 @@ class OffsetMapper:
     def observe(self, stamp: RawStamp, received_us: int) -> None:
         if stamp.clock != self.clock:
             raise ContractError("stamp is from another clock")
-        if not self._buckets:
-            self._take(stamp.us, received_us)
-            return
         offset = received_us - stamp.us
-        best = self._best()[0]
+        best = self._best()[0] if self._buckets else offset
         if offset < best - self.jump_us or stamp.us < self._high - max(self.jump_us, self.reach_us):
             # A delay cannot be negative, and reordering does not reach back
             # this far: the clock stepped, so the old mapping is wrong.
@@ -82,12 +82,9 @@ class OffsetMapper:
             self._take(stamp.us, received_us)
         elif offset > best + self.jump_us:
             # Late delivery or a clock that stopped or stepped back. A backlog
-            # arrives at once, so its offsets shrink as fast as its stamps
-            # advance; a stepped clock's stay together while time passes.
-            self._suspects = [*self._suspects, (stamp.us, received_us)][-self.confirm:]
-            offsets = [r - s for s, r in self._suspects]
-            spread, passed = max(offsets) - min(offsets), received_us - self._suspects[0][1]
-            if len(offsets) == self.confirm and spread <= self.jump_us // 10 and passed > spread:
+            # arrives at once; after a step every stamp stays off as time passes.
+            self._suspects.append((stamp.us, received_us))
+            if len(self._suspects) >= self.confirm and received_us - self._suspects[0][1] >= 2 * self.jump_us:
                 again = self._suspects
                 self.reset()
                 for s, r in again:
@@ -95,13 +92,13 @@ class OffsetMapper:
         else:
             self._suspects = []
             self._take(stamp.us, received_us)
+        self._recent.append((stamp.us, offset))
 
     def _take(self, stamp_us: int, received_us: int) -> None:
         offset, bucket = received_us - stamp_us, received_us // _BUCKET_US
         self._low = min(self._low, stamp_us) if self._count else stamp_us
         self._high = max(self._high, stamp_us) if self._count else stamp_us
         self._count += 1
-        self._recent.append((stamp_us, offset))
         if self._buckets and bucket <= self._buckets[-1][0]:
             if offset < self._buckets[-1][1]:
                 self._buckets[-1] = (self._buckets[-1][0], offset, stamp_us)
@@ -114,15 +111,14 @@ class OffsetMapper:
         return min((offset, stamp) for _, offset, stamp in self._buckets)
 
     def to_session(self, stamp: RawStamp) -> Mapped | Abstention:
-        if self._suspects and stamp.us >= min(s for s, _ in self._suspects):
-            return Abstention(reason=Reason.UNMAPPED_CLOCK)  # not known yet whether the clock stepped
         got = self.estimate(stamp)
         if isinstance(got, Abstention):
             return got
-        # Nothing was read after it arrived, so this stamp and every later one
-        # bound how far the clock may have fallen behind by then.
-        bound = min((o for s, o in self._recent if s >= stamp.us), default=self._recent[-1][1])
-        rise = max(0, bound - self._best()[0])
+        # A stamp is read before it arrives, so its own arrival bounds how far
+        # the clock may have fallen behind. Other stamps cannot: after a step
+        # back, an older reading may have a larger stamp.
+        own = min(reversed(self._recent), key=lambda p: abs(p[0] - stamp.us))[1]
+        rise = max(0, own - self._best()[0])
         return Mapped(us=got.us, uncertainty_us=got.uncertainty_us + rise, basis=got.basis)
 
     def estimate(self, stamp: RawStamp) -> Mapped | Abstention:
@@ -178,12 +174,20 @@ class AudioAligner:
     the stamp, so it covers both. A lasting hole over `gap_us` is reported as a
     Loss. A smaller one without a skipped sequence number is not: it shows only
     as that wider uncertainty until the old anchor leaves the 30 s window.
+
+    A send stamp used as a new anchor may itself be late. For `settle_us` the
+    uncertainty therefore reaches back to the earliest time the chunk can have,
+    right after the one before it. Limit: a backlog that never empties for that
+    long, or delays the very first chunks by more than `warmup_uncertainty_us`,
+    is taken for the normal delay.
     """
 
     def __init__(self, session: str, source: Source, *, rate: int = MEDIA_RATE, stamp_at_end: bool | None = None,
-                 gap_us: int = 200_000):
-        self.session, self.source, self.rate = session, source, rate
+                 gap_us: int = 200_000, settle_us: int = 1_000_000, warmup_uncertainty_us: int = RECEIPT_UNCERTAINTY_US):
+        self.session, self.source, self.rate, self.gap_us = session, source, rate, gap_us
         self.stamp_at_end = source is not Source.PLAYBACK if stamp_at_end is None else stamp_at_end
+        self.settle_us = settle_us
+        self.warmup_uncertainty_us = warmup_uncertainty_us  # for the very first chunks, with none before them
         # A sample counter is one more foreign clock: the mapped stamp plays
         # the part of the arrival time. The stamps bring their own base error.
         self._clock = OffsetMapper(clock="samples", basis=Basis.SAMPLES, base_uncertainty_us=0,
@@ -192,14 +196,14 @@ class AudioAligner:
 
     def reset(self) -> None:
         self._clock.reset()
-        self._next = 0  # first sample of the next chunk
+        self._count = 0  # samples so far
+        self._restart = 0  # value of the count at the last lost data
         self._seq: int | None = None
         self._end_us: int | None = None  # where the last chunk ended
+        self._floor_us: int | None = None  # the earliest it can have ended
+        self._anchored_us: int | None = None  # stamp that set an unproven anchor
         self._hole: tuple[int, int] | None = None  # time that may have passed without samples
-        self._error_us = 0
-
-    def _raw(self, sample: int) -> RawStamp:
-        return RawStamp(clock="samples", us=sample * 1_000_000 // self.rate)
+        self._error_us = 0  # of the last usable stamp
 
     def place(self, seq: int, samples: int, placed: Mapped | Abstention, received_us: int) -> list[Loss | AudioRef]:
         """The chunk's AudioRef, after a Loss when audio went missing before it.
@@ -213,49 +217,58 @@ class AudioAligner:
         if self._seq is not None and seq <= self._seq:
             return []
         missing = 0 if self._seq is None else seq - self._seq - 1
-        reason = LossReason.SEQUENCE_GAP if missing else None
+        lost = (missing, LossReason.SEQUENCE_GAP) if missing else None
         length = samples * 1_000_000 // self.rate
-        previous = self._end_us
         at = or_receipt(placed, received_us)
-        end = min(at.us + (0 if self.stamp_at_end else length), received_us)
+        stamped = min(at.us + (0 if self.stamp_at_end else length), received_us)
         if missing:
             self._clock.reset()
-            self._next = 0
-            self._hole = None
-        if at.basis is not Basis.RECEIPT:
-            epoch = self._clock.epoch
-            self._clock.observe(self._raw(self._next + samples), end)
-            if self._clock.epoch != epoch:  # time moved on without samples
-                self._clock.reset()
-                self._next = 0
-                self._clock.observe(self._raw(samples), end)
-                reason = reason or LossReason.DISCONTINUITY
-        stamped = end
-        counted = self._clock.estimate(self._raw(self._next + samples))
+            self._anchored_us = self._hole = None
+            self._restart = self._count
+        raw = RawStamp(clock="samples", us=(self._count + samples) * 1_000_000 // self.rate)
+        expected, epoch = self._clock.estimate(raw), self._clock.epoch
+        if at.basis is Basis.RECEIPT:
+            stamped = received_us  # still the latest the chunk can have ended
+        else:
+            self._error_us = at.uncertainty_us
+            self._clock.observe(raw, stamped)
+            if isinstance(expected, Abstention):
+                self._anchored_us = stamped
+            elif self._clock.epoch != epoch:
+                self._anchored_us = stamped
+                if stamped > expected.us:  # time moved on without samples, and has for a while
+                    self._restart = self._count
+                    lost = lost or (1, LossReason.DISCONTINUITY)
+        counted = self._clock.estimate(raw)
+        earliest = None if self._floor_us is None else self._floor_us + length
         if isinstance(counted, Mapped):
             end, basis = counted.us, counted.basis
-            if at.basis is not Basis.RECEIPT:
-                self._error_us = at.uncertainty_us + max(0, stamped - end)
-            uncertainty = counted.uncertainty_us + self._error_us
+            error = counted.uncertainty_us + self._error_us
+            if self._anchored_us is not None and stamped - self._anchored_us >= self.settle_us:
+                self._anchored_us = None  # no earlier stamp since: the anchor was not late
+            if self._anchored_us is None or not self.stamp_at_end:
+                earliest = max(earliest or 0, end - error)
+            uncertainty = max(error + max(0, stamped - end),
+                              error + self.warmup_uncertainty_us if earliest is None else end - earliest)
         else:
-            basis, uncertainty = at.basis, at.uncertainty_us
+            end, basis, uncertainty = stamped, at.basis, at.uncertainty_us
         start = max(0, end - length)
         out: list[Loss | AudioRef] = []
-        if reason is not None and previous is not None:
+        if lost is not None and self._end_us is not None:
             # Always reported, even when the estimates leave no room for it.
             # A discontinuity is confirmed a few chunks after it happened.
-            a, b = sorted(self._hole or (previous, start))
+            a, b = sorted(self._hole or (self._end_us, start))
             out.append(Loss(session=self.session, source=self.source, span=Span(start_us=a, end_us=b),
-                            count=max(1, missing), reason=reason))
+                            count=lost[0], reason=lost[1]))
         out.append(AudioRef(
             header=Header(session=self.session, source=self.source, seq=seq, span=Span(start_us=start, end_us=end),
                           uncertainty_us=uncertainty, basis=basis, received_us=received_us),
-            rate=self.rate, first_sample=self._next, samples=samples))
+            rate=self.rate, first_sample=self._count - self._restart, samples=samples))
         if at.basis is not Basis.RECEIPT:
-            if stamped - end <= self._clock.jump_us:
+            if stamped - end <= self.gap_us:
                 self._hole = None
-            elif self._hole is None and previous is not None:
-                self._hole = (previous, max(0, stamped - length))
-        self._seq, self._end_us = seq, end
-        self._next += samples
+            elif self._hole is None and self._end_us is not None:
+                self._hole = (self._end_us, max(0, stamped - length))
+        self._seq, self._end_us, self._floor_us = seq, end, earliest
+        self._count += samples
         return out
