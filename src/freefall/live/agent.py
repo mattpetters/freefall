@@ -457,18 +457,39 @@ class LiveAgent:
             if frame is None:
                 ok, status = False, "no fresh capture"
             else:
-                await self.backend.send_frame(self.s.ring.newest())
+                await self.backend.send_frame(frame)
         if ok and "live.focus" in self.s.capabilities:
-            try:
-                q = Question(name="foreground", kind="predicate", instructions=(
-                    f"Does the foreground window visibly belong to {name}? Check the active app name "
-                    "in the Mac menu bar and window contents. A Dock icon or text mention alone is insufficient."))
-                answer, = await asyncio.wait_for(self.decider.decide([q], images=[self.s.ring.newest()]), 5)
-                self.metrics.decisions += 1
-                if answer.probability is None or not 0.75 <= answer.probability <= 1:
+            # macOS can report activation before the Space transition finishes.
+            # Review a later frame once, isolating the tiny active application label.
+            for attempt in range(2):
+                try:
+                    view = frame
+                    prompt = (f"Does the foreground window visibly belong to {name}? Check the active app "
+                              "name in the Mac menu bar and window contents. A Dock icon or text mention alone is insufficient.")
+                    if attempt and self.s.mode == "drive":
+                        with Image.open(BytesIO(frame.jpeg)) as img:
+                            view, _ = self._crop(frame, img, (0, 0, 360, 64))
+                        prompt = (f"Is the active application name immediately beside the Apple logo in the "
+                                  f"macOS menu bar {name}? Reject missing or unreadable labels and page content.")
+                    q = Question(name="foreground", kind="predicate", instructions=prompt)
+                    answer, = await asyncio.wait_for(self.decider.decide([q], images=[view]), 5)
+                    self.metrics.decisions += 1
+                    print(f"Live foreground frame={frame.seq} attempt={attempt+1} p={answer.probability}",
+                          file=sys.stderr, flush=True)
+                    if answer.probability is not None and 0.75 <= answer.probability <= 1:
+                        break
+                    if not attempt:
+                        after = max(frame.t + 0.35, self.s.clock.now())
+                        newer = await self.s.ring.wait_for(lambda f: f.t > after, timeout=2)
+                        if newer is not None:
+                            frame = newer
+                            await self.backend.send_frame(frame)
+                            continue
                     ok, status = False, "foreground not visually verified"
-            except Exception:
-                ok, status = False, "foreground check unavailable"
+                    break
+                except Exception:
+                    ok, status = False, "foreground check unavailable"
+                    break
         if ok:
             self.expected_app = name
         print(f"Live open_app status={status} ms={round((self.s.clock.now()-start)*1000)}", file=sys.stderr, flush=True)

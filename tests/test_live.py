@@ -696,3 +696,37 @@ def test_borderline_speech_requires_local_intent_review(monkeypatch):
         await b.close()
 
     asyncio.run(run())
+
+
+def test_foreground_retry_requires_new_frame_and_verified_label():
+    from freefall.live.agent import LiveAgent
+    from freefall.decide.base import Answer
+
+    async def run(score):
+        s, _ = local_session()
+        s.capabilities.add("live.focus")
+        s.mode = "drive"
+        views = []
+
+        class Visual:
+            async def decide(self, questions, *, images):
+                views.append(images[0])
+                return [Answer("foreground", "predicate", probability=0.1 if len(views) == 1 else score)]
+
+        async def request(*args, **kwargs):
+            return {"status": "dock"}
+
+        async def capture():
+            for seq in (1, 2):
+                await asyncio.sleep(0.4)
+                s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now(), seq=seq))
+
+        s.request = request
+        agent = LiveAgent(s, FakeLiveBackend(), None, Visual())
+        result, _ = await asyncio.gather(agent._open_app("Dia", restore=True), capture())
+        assert len(views) == 2 and views[1].seq > views[0].seq
+        assert views[1].width < views[0].width
+        return result["ok"]
+
+    assert asyncio.run(run(0.95))
+    assert not asyncio.run(run(0.3))

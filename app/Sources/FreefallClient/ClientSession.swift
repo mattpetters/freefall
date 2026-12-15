@@ -429,11 +429,13 @@ public final class ClientSession {
         func reply(_ status: String) {
             send("live.appResult", ["query_id": query, "status": status])
         }
-        guard !stopped, live?.provider?.hasPrefix("local:") == true,
-              config.mode == .background || (config.mode == .drive && config.driveConsent),
-              launching == nil,
-              let (url, id, item) = LiveAppLauncher.resolve(name, target: config.targetApp)
-        else { reply("unavailable"); return }
+        guard !stopped else { reply("session stopped"); return }
+        guard live?.provider?.hasPrefix("local:") == true else { reply("local Live required"); return }
+        guard config.mode == .background || (config.mode == .drive && config.driveConsent)
+        else { reply("input mode does not permit launching apps"); return }
+        guard launching == nil else { reply("another app is opening"); return }
+        guard let (url, id, item) = LiveAppLauncher.resolve(name.trimmingCharacters(in: .whitespaces), target: config.targetApp)
+        else { reply(config.targetApp == nil ? "app not found" : "app not found or outside selected target"); return }
         let previous = Apps.frontmost
         launching = Task { @MainActor [weak self] in
             guard let self else { return }
