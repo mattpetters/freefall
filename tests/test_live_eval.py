@@ -220,6 +220,17 @@ def test_fake_providers_are_named():
     assert runner.fakes({"live": "local:custom:qwen4", "stt": "openai-compatible:parakeet", "decider": "jev"}) == []
 
 
+def test_dead_model_server_is_named_and_not_scored():
+    import socket
+
+    with socket.create_server(("127.0.0.1", 0)) as up, socket.create_server(("127.0.0.1", 0)) as gone:
+        dead = gone.getsockname()[1]
+        gone.close()
+        cfg = Config(provider="custom:qwen4", decider="jev:clef", stt="fake:hi", live_provider="local")
+        cfg.base_urls |= {"custom": f"http://127.0.0.1:{up.getsockname()[1]}/v1", "typesafe": f"http://127.0.0.1:{dead}/v1"}
+        assert runner.unreachable(cfg) == [f"jev:clef at 127.0.0.1:{dead}"]
+
+
 def test_fake_planner_does_not_fake_live_speech():
     cfg = Config(provider="custom:qwen4", stt="openai-compatible:parakeet")
     assert bench_live.selection("live", cfg, "local", "fake:fixture") == ("openai-compatible:parakeet", "local:custom:qwen4")

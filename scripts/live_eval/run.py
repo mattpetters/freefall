@@ -20,12 +20,14 @@ import json
 import os
 import platform
 import resource
+import socket
 import subprocess
 import sys
 import time
 import urllib.request
 import wave
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import scenarios
 import score
@@ -63,6 +65,21 @@ def require_unlocked() -> None:
 
     if (Quartz.CGSessionCopyCurrentDictionary() or {}).get("CGSSessionScreenIsLocked"):
         raise RuntimeError("the screen is locked: unlock this Mac and run again")
+
+
+def unreachable(cfg) -> list[str]:
+    """Local model servers the config needs that do not answer. Else a dead
+    server would be scored as an agent that missed."""
+    down = []
+    for spec in {cfg.provider, cfg.decider, cfg.stt, cfg.live_provider.removeprefix("local:")}:
+        vendor = {"jev": "typesafe"}.get(spec.split(":")[0], spec.split(":")[0])
+        url = urlsplit(cfg.base_url(vendor))
+        if url.hostname in ("127.0.0.1", "localhost", "::1"):
+            try:
+                socket.create_connection((url.hostname, url.port or 80), timeout=3).close()
+            except OSError:
+                down.append(f"{spec} at {url.netloc}")
+    return sorted(down)
 
 
 def scrub(url: str) -> str:
@@ -105,6 +122,9 @@ async def one(spec: dict, out: Path) -> dict:
     cfg = load_config(spec.get("config"))
     if scenarios.PLAYBACK in trial.requires and getattr(cfg, "live_playback", None) is not True:
         return run | {"anchors": tl["anchors"], "unsupported": "this runtime has no separate app audio input"}
+
+    if down := unreachable(cfg):
+        return run | {"anchors": tl["anchors"], "error": f"model server not running: {', '.join(down)}"}
 
     scenario, events = out / "scenario.json", out / "fixture.jsonl"
     scenario.write_text(json.dumps({"screen": trial.screen, "changes": tl["changes"]}))
