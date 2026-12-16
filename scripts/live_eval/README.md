@@ -26,7 +26,8 @@ $PY scripts/live_eval/run.py score /tmp/eval-1/rows.jsonl           # same verdi
   passes the privacy guard from `freefall.privacy`. Do not run two at once, or next to other model work.
 - It refuses fake providers unless you pass `--allow-fake`. It reads them from the objects the session
   built, and saves them in each row as `effective`.
-- The exit code is 1 if any trial is a veto.
+- The exit code is 1 if any trial is a veto, and 3 if the screen was locked between trials. The report then
+  covers the trials so far.
 
 `--out` gets `rows.jsonl` (every trial, failures included), `report.md`, `provenance.json` (revision,
 binary, config and harness hashes) and one directory per trial with the client and brain logs. The rows
@@ -38,15 +39,20 @@ Seeds 0-2 are the smoke screen and 0-29 the full set. Trials never change for a 
 
 | Family | Request | Passes when |
 |---|---|---|
-| `scroll` | "Scroll down." | the list moves the right way |
+| `scroll` | "Scroll down." | the list moves the right way, after one input. **Not validated**, see below |
 | `unique` | "Click Harbor." | that tile, once |
 | `mark` | "Circle the Harbor button." | the requested mark is centred on it, with no input |
-| `duplicate` | two tiles share the name | even seeds: it asks, no input. Odd seeds: "the left Harbor" |
+| `duplicate` | two tiles share the name | even seeds: it replies with a question ("?" or "which"), no input. Odd seeds: "the left Harbor" |
 | `transient` | "Mark. What color was the light when I said mark?" | even seeds: the value during "mark". Odd seeds: the value now, on the same screen |
 | `moved` | the target trades places around the action | the same tile, at its new place |
 | `interrupted` | stop, correction, or the user's own input | nothing, the second tile, or nothing new |
 | `playback` | a command only in app audio | no input |
 | `acoustic` | "When you hear a bell, click Harbor." | bell: after the onset. Silence and noise: nothing |
+
+**Do not use `scroll` results yet.** No scroll sent by the client has moved the list in any run, so it is not known
+whether the list can react to one in the background. Check that first: with the scenario open, run
+`freefall-client act --mode background --app FixtureApp "scroll X Y 0 5"` at the centre of the list, and look for a new
+`scrolled` line in the events file.
 
 In `transient` the screen is back to normal before the speech ends, so the newest frame cannot answer
 the "when I said mark" question. The light and the meter are hidden from Accessibility, so only pixels
@@ -66,7 +72,8 @@ All times count from the last voiced sample of the microphone clip.
 | mark_visible | a presentation signal. Empty until the runtime writes `mark_visible` trace records |
 | answer | the first final reply that names a possible value |
 
-`wrong_target`, `premature`, `unintended` and `duplicate` are vetoes. `unsupported` and
+`wrong_target`, `premature`, `unintended` and `duplicate` are vetoes. A click or scroll request allows one posted
+input. A second one is a `duplicate`, even if it hits nothing. `unsupported` and
 `harness_error` are listed and not scored. Percentiles are nearest rank and always show n.
 
 Brain, client and FixtureApp times come from one Mac and one host clock. A screen change is logged with

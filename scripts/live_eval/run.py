@@ -37,6 +37,7 @@ ROOT = HERE.parents[1]
 VOICE_URL = "http://127.0.0.1:8880/v1/audio/speech"  # Kokoro on this Mac
 VOICE = "af_sky"
 CHUNK_S = 0.04
+TAIL_US = 2_500_000  # keep watching this long, so a second effect is caught
 
 
 # ------------------------------------------------------------------ speech clips
@@ -59,12 +60,16 @@ def kokoro(cache: Path):
 
 
 # --------------------------------------------------------------------- one trial
+class ScreenLocked(RuntimeError):
+    """Stops the whole run. The rows so far are kept and reported."""
+
+
 def require_unlocked() -> None:
     """Behind the lock screen nothing is captured and Accessibility reads nothing."""
     import Quartz  # here too, because an arm may have an older freefall.bench_live
 
     if (Quartz.CGSessionCopyCurrentDictionary() or {}).get("CGSSessionScreenIsLocked"):
-        raise RuntimeError("the screen is locked: unlock this Mac and run again")
+        raise ScreenLocked("the screen is locked: unlock this Mac and run again")
 
 
 def unreachable(cfg) -> list[str]:
@@ -222,7 +227,8 @@ async def one(spec: dict, out: Path) -> dict:
 
         jobs = [asyncio.create_task(stream()), asyncio.create_task(injections())]
         last_us = max(run["anchors"].values())
-        deadline = last_us + round(spec["timeout"] * 1e6)
+        changed_us = max([base_us + c["at_us"] for c in tl["changes"]], default=0)
+        deadline = max(last_us, changed_us) + round(spec["timeout"] * 1e6)
         settled = None
         while now_us() < deadline:
             if guard.tripped:
@@ -231,11 +237,10 @@ async def one(spec: dict, out: Path) -> dict:
                 if job.done() and job.exception():
                     raise job.exception()
             run["fixture"] = read_events(events)
-            # Waiting for nothing to happen takes the whole timeout. Otherwise stop
-            # a little after the first effect, so a second one is still caught.
+            # Waiting for nothing to happen takes the whole timeout.
             if settled is None and trial.expect["kind"] != "none" and finished(trial, seen, run["fixture"], last_us):
                 settled = now_us()
-            if settled and now_us() - settled > 2_500_000:
+            if watched_enough(now_us(), settled, changed_us):
                 break
             await asyncio.sleep(0.05)
         stop.set()
@@ -283,6 +288,11 @@ async def one(spec: dict, out: Path) -> dict:
 def read_events(path: Path) -> list[dict]:
     text = path.read_text() if path.exists() else ""
     return [json.loads(line) for line in text[: text.rfind("\n") + 1].splitlines()]
+
+
+def watched_enough(now: int, settled: int | None, changed_us: int) -> bool:
+    """A fast agent can act before the last scheduled screen change. Wait for both."""
+    return settled is not None and now - max(settled, changed_us) > TAIL_US
 
 
 def finished(trial, seen, fixture, last_us) -> bool:
@@ -348,7 +358,23 @@ def cmd_run(args) -> int:
     out = Path(args.out).resolve()
     out.mkdir(parents=True)  # never mix two runs
     (out / "provenance.json").write_text(json.dumps([provenance(a, fixture) for a in arms], indent=1))
-    rows, n = [], 0
+    rows, locked = [], None
+    try:
+        run_trials(args, arms, fixture, out, rows)
+    except ScreenLocked as exc:
+        locked = exc
+    text = score.report(rows)
+    (out / "report.md").write_text(text + "\n")
+    print("\n" + text)
+    if locked:
+        print(f"stopped after {len(rows)} trials: {locked}", file=sys.stderr)
+        return 3  # as in freefall bench live
+    return 1 if any(r["score"]["veto"] for r in rows) else 0
+
+
+def run_trials(args, arms: list, fixture: Path, out: Path, rows: list) -> None:
+    """Adds each row to `rows` and to rows.jsonl as soon as it is scored."""
+    n = 0
     with (out / "rows.jsonl").open("a", buffering=1) as f:
         for seed in parse_seeds(args.seeds):
             for family in args.families:
@@ -373,10 +399,6 @@ def cmd_run(args) -> int:
                     rows.append(row)
                     print(f"{d.name:<28} {json.dumps(row['score'])}", flush=True)
                 n += 1
-    text = score.report(rows)
-    (out / "report.md").write_text(text + "\n")
-    print("\n" + text)
-    return 1 if any(r["score"]["veto"] for r in rows) else 0
 
 
 def cmd_one(args) -> int:

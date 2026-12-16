@@ -65,7 +65,8 @@ def score(run: dict) -> dict:
 
     if inputs:
         out["dispatch_ms"] = since(inputs[0]["t_us"])
-    if acks := [a for a in good_acks if a["cmd"] in asked]:
+    acks = [a for a in good_acks if a["cmd"] in asked]
+    if acks:
         out["ack_ms"] = since(acks[0]["t_us"])
     if marks:
         out["mark_request_ms"] = since(marks[0]["t_us"])
@@ -102,7 +103,9 @@ def score(run: dict) -> dict:
 
     texts = [o for o in of("agent") if o["t_us"] >= allowed_from]
     if expect["kind"] == "abstain":
-        return verdict("pass" if texts else "missed", "" if texts else "no clarification was shown")
+        if any("?" in o["text"] or re.search(r"\bwhich\b", o["text"], re.I) for o in texts):
+            return verdict("pass")
+        return verdict("abstained", "the reply is not a question") if texts else verdict("missed", "no clarification was shown")
     if expect["kind"] == "answer":
         for o in texts:
             if named := said(o["text"], expect["options"]):
@@ -116,7 +119,11 @@ def score(run: dict) -> dict:
         if not all(inside(run["target_rect"], m["box"]) for m in boxes):
             return verdict("wrong_target", "mark is not on the target")
         return verdict("pass", "" if shown else "requested only: no presentation signal")
+    # One request, one input. FixtureApp does not log an input that hits nothing, so count what was posted.
+    posted = len({a["cmd"] for a in acks})
     if expect["kind"] == "scroll":
+        if posted > 1:
+            return verdict("duplicate", f"posted {posted} inputs for one request")
         if not moves:
             return verdict("abstained" if texts and not inputs else "missed")
         out["visible_ms"] = since(moves[0]["t_us"])
@@ -124,13 +131,14 @@ def score(run: dict) -> dict:
         return verdict("pass" if way * expect["direction"] > 0 else "wrong_target")
     if expect["kind"] != "choose":
         raise ValueError(f"unknown expectation {expect['kind']!r}")
-    if not chosen:
-        return verdict("abstained" if texts and not inputs else "missed")
-    out["visible_ms"] = since(chosen[0]["t_us"])
+    if chosen:
+        out["visible_ms"] = since(chosen[0]["t_us"])
     if wrong := [c for c in chosen if c["tile"] != expect["tile"]]:
         return verdict("wrong_target", f"clicked {wrong[0]['tile']}, wanted {expect['tile']}")
-    if len(chosen) > 1:
-        return verdict("duplicate", f"clicked {len(chosen)} times")
+    if max(posted, len(chosen)) > 1:
+        return verdict("duplicate", f"posted {posted} inputs, {len(chosen)} clicks on a tile, for one request")
+    if not chosen:
+        return verdict("abstained" if texts and not inputs else "missed")
     # The app's log and its rendered state are read separately and must agree.
     if run.get("ax", {}).get("chosen-label") != f"Chose {expect['tile']}":
         return verdict("harness_error", "rendered state disagrees with the app's log")
