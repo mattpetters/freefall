@@ -133,6 +133,26 @@ def test_early_double_and_missing_actions():
     assert missed["verdict"] == "missed" and "visible_ms" not in missed
 
 
+@pytest.mark.parametrize("family", ["unique", "moved", "scroll"])
+def test_extra_input_that_hits_nothing_is_a_veto(family):
+    run = observe(family, 0)
+    t = run["observed"][0]["t_us"] + 100_000
+    run["observed"] += [{"kind": "dispatch", "t_us": t, "cmd": "c_9", "verb": "click", "line": "click 5 5", "mutating": True},
+                        {"kind": "ack", "t_us": t + 9_000, "cmd": "c_9", "ok": False}]
+    assert scorer.score(run)["verdict"] == "pass", "input the client refused is not a second input"
+    run["observed"][-1]["ok"] = True
+    s = scorer.score(run)
+    assert s["verdict"] == "duplicate" and s["veto"]
+
+
+def test_clarification_must_be_a_question():
+    run = observe("duplicate", 0)
+    run["observed"][0]["text"] = "Done, I clicked it."
+    assert scorer.score(run)["verdict"] == "abstained"
+    run["observed"][0]["text"] = "Tell me which Meadow you want."
+    assert scorer.score(run)["verdict"] == "pass"
+
+
 def test_acting_before_the_sound_is_premature():
     run = observe("acoustic", 0)
     for o in run["observed"]:
@@ -210,6 +230,50 @@ def test_replay_gives_the_same_verdicts(tmp_path, capsys):
 
 
 # ---------------------------------------------------------------- runner and old bench
+def test_watching_goes_on_until_the_last_screen_change():
+    """A correct click 0.3 s after the speech, and a swap at 2.8 s."""
+    click, swap, tail = 300_000, 2_800_000, runner.TAIL_US
+    assert not runner.watched_enough(click + tail + 1, click, swap)
+    assert not runner.watched_enough(swap + tail, click, swap)
+    assert runner.watched_enough(swap + tail + 1, click, swap)
+    assert runner.watched_enough(click + tail + 1, click, 0)
+    assert not runner.watched_enough(10**9, None, swap), "nothing has happened yet"
+
+
+def test_locked_screen_keeps_the_report_and_is_not_a_veto(monkeypatch, tmp_path):
+    def trials(args, arms, fixture, out, rows):
+        rows.append(observe("unique", 0, "wrong"))
+        rows[0]["score"] = scorer.score(rows[0])
+        raise runner.ScreenLocked("the screen is locked")
+
+    monkeypatch.setattr(runner, "run_trials", trials)
+    monkeypatch.setattr(runner, "parse_arm", lambda a: {"name": a})
+    monkeypatch.setattr(runner, "provenance", lambda a, f: {})
+    out = tmp_path / "out"
+    assert runner.main(["run", "--out", str(out), "--seeds", "0"]) == 3
+    assert "wrong_target 1" in (out / "report.md").read_text()
+
+
+def test_calibration_gives_the_planner_app_frame_points(monkeypatch, tmp_path):
+    """Local `act` takes display points. The planner sees only the app's own frame."""
+    import asyncio
+
+    client = tmp_path / "client"
+    client.write_text(f'#!/bin/sh\necho "$@" >> {tmp_path}/calls\ncase "$*" in\n'
+                      '*search-field*--in-app-frame*) echo 11 12;;\n*search-field*) echo 911 912;;\n'
+                      '*result-2*--in-app-frame*) echo 21 22;;\nesac\n')
+    client.chmod(0o755)
+
+    async def up(self):
+        pass
+
+    monkeypatch.setattr(bench_live.Bench, "fixture_up", up)
+    bench = bench_live.Bench(Config(), freefall=client, fixture=tmp_path, out_dir=tmp_path)
+    first, second = asyncio.run(bench.calibrate())
+    assert first.startswith("click 11 12\n") and second.startswith("click 21 22\n")
+    assert "click 911 912" in (tmp_path / "calls").read_text()
+
+
 def test_arms_alternate_and_seeds_parse():
     assert [runner.order(["a", "b"], i) for i in range(3)] == [["a", "b"], ["b", "a"], ["a", "b"]]
     assert runner.parse_seeds("0-2,7") == [0, 1, 2, 7]
