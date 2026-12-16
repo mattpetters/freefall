@@ -114,7 +114,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.title = "FixtureApp"
         if let scenario {
             w.contentView = NSHostingView(rootView: ScenarioView(model: scenario))
-            w.level = .floating  // a covered window gets no display refreshes
         } else {
             w.contentView = NSHostingView(rootView: FixtureView(model: model))
         }
@@ -130,7 +129,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         w.orderFront(nil)
         window = w
-        if let scenario, let view = w.contentView { scenario.start(in: view) }
+        if let scenario, let view = w.contentView {
+            // A covered window gets no display refreshes. Not .floating: the client
+            // captures and clicks only windows at the normal level.
+            w.orderFrontRegardless()
+            scenario.start(in: view)
+        }
         FileHandle.standardError.write(Data("FixtureApp: window at \(w.frame) visible=\(w.isVisible)\n".utf8))
         if ProcessInfo.processInfo.environment["FIXTURE_ACTIVATE"] == "1" {
             NSApp.activate(ignoringOtherApps: true)
