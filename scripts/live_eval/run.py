@@ -253,6 +253,8 @@ async def one(spec: dict, out: Path) -> dict:
         if presented != len(tl["changes"]):
             raise RuntimeError(f"{presented} of {len(tl['changes'])} screen changes were presented")
         start = [e["offset"] for e in seen if e["kind"] == "scrolled" and e["t_us"] < base_us]
+        if trial.expect["kind"] == "scroll" and not start:
+            raise RuntimeError("FixtureApp reported no starting scroll position")
         run["start_offset"] = start[-1] if start else 0.0
         run["observed"] = [e for e in seen if not (e["kind"] == "scrolled" and e["t_us"] < base_us)]
     except Exception as exc:
