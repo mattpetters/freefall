@@ -124,9 +124,15 @@ final class ScenarioModel: NSObject, ObservableObject {
     }
 }
 
-private struct OffsetKey: PreferenceKey {
-    static let defaultValue = 0.0
-    static func reduce(value: inout Double, nextValue: () -> Double) { value = nextValue() }
+private extension View {
+    /// Before macOS 15 nothing is reported, and run.py then fails the trial as a harness error.
+    @ViewBuilder func onScroll(_ report: @escaping (Double) -> Void) -> some View {
+        if #available(macOS 15, *) {
+            onScrollGeometryChange(for: Double.self, of: { $0.contentOffset.y }) { _, y in report(y) }
+        } else {
+            self
+        }
+    }
 }
 
 struct ScenarioView: View {
@@ -189,15 +195,11 @@ struct ScenarioView: View {
                         Text("Row \(i)").frame(width: 360, height: 28, alignment: .leading).id(i)
                     }
                 }
-                .background(GeometryReader { g in
-                    Color.clear.preference(key: OffsetKey.self, value: -g.frame(in: .named("list")).minY)
-                })
             }
-            .coordinateSpace(name: "list")
+            .onScroll { model.scrolled(to: $0) }
             .accessibilityIdentifier("list")
             .frame(width: 380, height: 260)
-            .onPreferenceChange(OffsetKey.self) { model.scrolled(to: $0) }
-            .onAppear { proxy.scrollTo(model.screen.start_row ?? 30, anchor: .top) }
+            .onAppear { DispatchQueue.main.async { proxy.scrollTo(model.screen.start_row ?? 30, anchor: .top) } }
         }
     }
 }
