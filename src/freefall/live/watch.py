@@ -4,7 +4,6 @@
                                            that the light turns red? yes / no
     "mark it when the music starts"     -> the same. Either way the first yes draws a mark: a frame
                                            around the screen with those words, and a line of text
-    "did the light turn red just now?"  -> answered from the answers of the last seconds
 
 The question always has the same two answers, and holds the user's own words. Nothing here judges whether
 one look can answer it: the model does, or says that it does not know.
@@ -29,19 +28,18 @@ from .trace import TraceKind
 
 YES, NO = "yes", "no"
 WATCH_S = 300.0  # an unanswered request ends by itself
-AFTER_S = 60.0  # how long it goes on after the notice, for "did it?"
+AFTER_S = 60.0  # how long "stop watching" still means this request after its notice
 PROBE_S = 5.0  # between two looks at whether the model server is up
 MARK_COLOR, MARK_TTL_MS = "#ff6233", 12_000
 OFF = ("off", "")
 
 
 # ------------------------------------------------------------------ the user's words
-# Three fixed forms. Every other sentence goes where it went before, to the planner. Do not add word lists
-# that judge the statement: each one took ordinary sentences away from the planner, or lost clear requests.
+# Two fixed forms, each one sentence with nothing after it. When in doubt, the planner gets the sentence. Do not
+# add word lists that judge the statement: each one took sentences from the planner, or lost clear requests.
 @dataclass(frozen=True)
 class Ask:
-    kind: str  # "watch", "past" or "end"
-    what: str = ""  # watch: the user's statement, word for word. past: the question, without "just now"
+    what: str  # the user's statement, word for word. Empty: stop watching
     listen: bool = False  # "listen for ...": the sound cue can do this without the observer
 
 
@@ -50,34 +48,20 @@ def _re(pattern: str) -> re.Pattern[str]:
 
 
 _WATCH = _re(r"^(?:(?:tell me|let me know|mark it|notify me) when|watch for|(?P<listen>listen for)) (?P<what>.+)$")
-_END = _re(r"^(?:stop watching|stop listening|cancel (?:the )?watch|stop watch)\b")
-_LATELY = _re(r"\b(?:just now|(?:a )?(?:few |couple of |couple |\w+ )?(?:seconds?|moments?) ago"
-              r"|(?:in|during|over) the (?:last|past) (?:few |couple of |\w+ )?(?:seconds?|moments?))\b")
-_QUESTION = _re(r"^(?:was|were|did|has|have) ")  # so "open the door just now" stays a command
-_SMALL = {"the", "a", "an", "is", "are", "was", "were", "did", "has", "have", "been"}
+_END = _re(r"^(?:cancel (?:the )?watch|stop watch|stop (?:watching|listening)(?: (?:for|that|it)\b.*)?)(?:,? please)?$")
+# Perhaps a second step, which only the planner can do. Also takes "red and green": that is accepted.
+_MORE = _re(r"\b(?:and|then)\b|[.!?;…]\s|,(?! please$)")
 
 
 def read(text: str) -> Ask | None:
-    """A request to watch, its end, or a question about the last seconds. None: an ordinary request."""
+    """A request to watch, or its end. None: an ordinary request."""
     said = LEAD.sub("", " ".join(text.translate(QUOTES).split())).rstrip(" .,;:!?…")
+    if _MORE.search(said):
+        return None
     if _END.match(said):
-        return Ask("end")
-    if m := _WATCH.match(said):
-        return Ask("watch", m["what"], bool(m["listen"]))
-    rest, lately = _LATELY.subn("", said)
-    rest = rest.strip(" ,")
-    return Ask("past", rest) if lately and _QUESTION.match(rest) else None
-
-
-def _words(text: str) -> set[str]:
-    """The content words, without the endings that differ between "turns", "turned" and "turn"."""
-    return {re.sub(r"(?:ing|ed|es|s|e)$", "", w) if len(w) > 3 else w
-            for w in re.findall(r"[\w']+", text.lower()) if w not in _SMALL}
-
-
-def same(asked: str, watched: str) -> bool:
-    """Is every content word of the question in the watched statement?"""
-    return set() < _words(asked) <= _words(watched)
+        return Ask("")
+    m = _WATCH.match(said)
+    return Ask(m["what"], bool(m["listen"])) if m else None
 
 
 # ------------------------------------------------------------------ one Live session
@@ -107,7 +91,6 @@ class Watch:
         self.obs: observer.Observer | None = None
         self.cut = False  # did `halt` end a request of the user?
         self._numbers = itertools.count(1)
-        self._first: int | None = None  # number of the first answer to this question
         self._told = False
         self._failed = 0
         self._playback_id = ""
@@ -246,20 +229,15 @@ class Watch:
         ask, agent = read(speech.text), self.s.live
         if ask is None or not speech.complete:
             return False
-        if ask.kind == "watch":
-            if not self.observing and not (ask.listen and self.hearing[0] == "on"):
-                return False
-        elif self.ask is None:
-            return False  # nothing is watched, so it is about something else
-        elif ask.kind == "past" and not (self.observing and same(ask.what, self.ask.what)):
-            return False
-        if ask.kind == "end":
+        if not ask.what:
+            if self.ask is None:
+                return False  # nothing is watched, so it is about something else
             self.drop()
             reply = "I stopped watching."
+        elif not self.observing and not (ask.listen and self.hearing[0] == "on"):
+            return False
         elif speech.text in agent.backend.doubtful:
             reply = "Was that for me? Please ask again."
-        elif ask.kind == "past":
-            reply = self._answer()
         else:
             if self._playback_id and self.hearing[0] == "unavailable":
                 await self._listen()  # perhaps the app runs again
@@ -273,7 +251,7 @@ class Watch:
         if not up and not (ask.listen and self.hearing[0] == "on"):
             return "The observer's model server is not answering, so I can't watch for that."
         self.drop()
-        self.ask, self._first, self._told, self._failed = ask, None, False, 0
+        self.ask, self._told, self._failed = ask, False, 0
         self._end_in(WATCH_S)
         if up:
             self._open()
@@ -289,7 +267,7 @@ class Watch:
             s.live_request.allowed, cfg.live_observer_url, cfg.live_observer_model, self.clock, s.id,
             f"Is this true now: {self.ask.what}?", [YES, NO],
             audio=c.Source.PLAYBACK if self.hearing[0] == "on" else c.Source.MIC,
-            ttl_us=s.history.timeline.horizon_us, memory_short=observer.memory_is_short, numbers=self._numbers)
+            memory_short=observer.memory_is_short, numbers=self._numbers)
         self._pump = self._task(self._read(self.obs))
 
     def _arm(self) -> None:
@@ -304,18 +282,6 @@ class Watch:
         if self.drop():
             self._task(self.s.live._notice("I stopped watching, because it did not happen. Ask again if you still need it."))
 
-    def _answer(self) -> str:
-        line = self.s.history.timeline
-        seen = [e for e in line.recent(line.horizon_us) if isinstance(e, c.Evidence)
-                and e.header.source is c.Source.OBSERVER and self._first is not None and e.header.seq >= self._first]
-        yes = [e for e in seen if e.value == YES]
-        if yes:
-            return f"It looked like that {self._ago(yes[-1]) or 'just now'}: {self.ask.what}."
-        if seen:
-            return (f"I did not see this: {self.ask.what}. I looked {len(seen)} time{'s' if len(seen) > 1 else ''} in the last "
-                    f"{line.horizon_us // 1_000_000} seconds, so I can miss something short.")
-        return "I can't tell. I have no clear answer for the last few seconds."
-
     # ---------------------------------------------------------------- answers
     async def _read(self, obs: observer.Observer) -> None:
         async for item in obs.observations():
@@ -325,12 +291,13 @@ class Watch:
             self.s.trace(TraceKind.LOOKUP, item, route="observer")
             if isinstance(item, c.Evidence):
                 self.s.history.timeline.add(item)
-                self._first = item.header.seq if self._first is None else self._first
-                if item.value == YES and not self._told:
-                    self._told = True
-                    self._end_in(AFTER_S)
-                    await self._tell(item)
             await self._judge(item)
+            if isinstance(item, c.Evidence) and item.value == YES:
+                self._told = True
+                self._end_in(AFTER_S)
+                await self._tell(item)
+                self._retire()  # the answer is known: leave the GPU to the planner
+                return
 
     async def _tell(self, seen: c.Evidence) -> None:
         """The only two things that an answer or a sound can cause."""
@@ -375,7 +342,7 @@ class Watch:
             return
         self._failed += 1
         await self._seeing(("degraded", (c.Reason.TIMEOUT if why is c.Reason.EXPIRED else why).value))
-        if self._failed == 3 and not self._told:
+        if self._failed == 3:
             with contextlib.suppress(Exception):
                 await self.s.live._notice("The observer is not answering, so I may miss it. I keep trying.")
 
