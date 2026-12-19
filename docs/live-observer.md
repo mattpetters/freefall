@@ -23,19 +23,23 @@ The code is `src/freefall/live/watch.py`. The user sets the question by voice:
 | "Tell me when the light turns red" | The observer is asked once a second: `Is this true now? "the light is red"`. The answers are yes and no. |
 | "Mark it when the music starts" | The same, with "the music is playing". |
 | "Did the light turn red just now?" | Freefall answers from the observer's own answers of the last 8 seconds. |
-| "Stop watching" | The request ends. "Stop" also ends it, and so does "stop looking for ..." while a request runs. |
-| "What did you click just now?", "Why did that fail just now?" | Not for the observer. These go to the planner, as before. |
+| "Stop watching" | The request ends. "Stop" also ends it, and so does "stop looking for the light" while the light is watched. "Stop looking for" anything else goes to the planner. |
+| "What did you click just now?", "Did your click work just now?", "Why did that fail just now?" | Not for the observer. These go to the planner, as before. |
+| "Tell me when the meeting is", "... when the song was released" | Asks for a time. This goes to the planner, as before. |
 | "Tell me when it changes", "... turns red and click Save", "... blinks three times" | Freefall says that it cannot watch for that. It starts nothing. |
 
 **The choice.** Every question has the same two answers, yes and no. A short list of verbs in `watch.py` changes
 the user's sentence into a statement that one picture, or one second of sound, can show. No model does this
 step. Change, comparison, count, order, duration and double conditions do not fit, so Freefall refuses them in words.
-It knows them from a list of words, such as "louder" or "twice". A comparison with a word that is not on the list gets
+It knows them from a list of words, such as "louder" or "twice". "The lower light turns red" is accepted, because
+"lower" only names the light there. A comparison with a word that is not on the list gets
 through, and is then watched as if one look could show it. Freefall always shows the statement, so the user can see this.
 "Click Save when the light turns red" is not a request for the observer. It goes to the planner, as before.
 
 Rules:
 
+- A sentence goes to the planner, as before, unless it clearly is a watch request or a question about what was seen or
+  heard. Questions with "you", "your", "I" or "my" are about somebody's work, except "did you see it?".
 - One request at a time. A new one replaces the old one. It ends after 5 minutes, or 1 minute after the first yes.
 - The first yes is reported once, with the time since then if that is 2 seconds or more.
 - A question about the last seconds counts only answers to the same statement, and only clear ones. "Not that I

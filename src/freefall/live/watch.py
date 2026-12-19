@@ -36,10 +36,12 @@ OFF = ("off", "")
 
 
 # ------------------------------------------------------------------ the user's words
+# One rule for every list below: what the planner got before, it still gets, unless the sentence clearly
+# asks to watch for something or is about what was seen or heard. A wrong grab costs more than a miss.
 @dataclass(frozen=True)
 class Ask:
     kind: str  # "watch", "past", "end", or "unfit": no yes/no question can be made of it
-    what: str = ""  # watch: the statement. past: the words after "did" or "was". end: empty for "stop watching"
+    what: str = ""  # watch: the statement. past: the words after "did" or "was". end: what to stop watching
     lately: bool = False  # past: it names the last seconds, so only the observer could know
 
 
@@ -53,22 +55,33 @@ _DO = rf"(?:{_TELL}|{_MARK})"
 _WHEN = r"(?:when|once|as soon as)"
 _WATCH = _re(rf"^{_DO} {_WHEN} (?P<what>.+)$")
 _WATCH_LAST = _re(rf"^{_WHEN} (?P<what>.+?),? (?:then )?(?:please )?{_DO}$")
-_END = _re(r"^(?:stop|quit|cancel) (?:(?:the )?watch|(?:watching|looking|listening)(?: for .+)?)$")
-_LATELY = (r"(?:just now|recently|(?:a )?(?:few |couple of |couple |\w+ )?(?:seconds?|moments?) ago"
+_END = _re(r"^(?:stop|quit|cancel) (?:the watch|(?P<bare>watching)|(?:watching|looking|listening)(?: (?:for )?(?P<what>.+))?)$")
+_LATELY = (r"(?:just now|(?:a )?(?:few |couple of |couple |\w+ )?(?:seconds?|moments?) ago"
            r"|(?:in|during|over) the (?:last|past) (?:few |couple of |\w+ )?(?:seconds?|moments?))")
 _LATELY_LAST, _LATELY_FIRST = _re(rf"[\s,]+{_LATELY}$"), _re(rf"^{_LATELY}[\s,]+")
 _YES_NO = _re(r"^(?:was|were|did|has|have) (?P<what>.+)$")
-# About what was seen or heard. "Why ...", and whatever Freefall or the user did, is for the planner.
-_OPEN = _re(r"^(?:what|which|who|where|when|how (?:many|much|long|often))\b(?!.*\b(?:i|you|we)\b)")
+# About what was seen or heard. "Why ..." is for the planner.
+_OPEN = _re(r"^(?:what|which|who|where|when|how (?:many|much|long|often))\b")
+# About what Freefall or the user did, so for the planner.
+_OWN = _re(r"\b(?:i|me|you|your|we|us|my|our|freefall)\b")
+_OWN_WATCH = _re(r"\b(?:i|me|you|your|we|us|freefall)\b")  # "tell me when my download finishes" is a watch request
+_SENSE = _re(r"^you (?:see|notice|hear) ")
+# "Tell me when the meeting is", "... when the song was released", "... when the war ended": asks for a time.
+_NAMED = r"(?<!\bthe )(?<!\ba )(?<!\ban )"  # "the lower light", "the closed sign": the word only says which thing
+_TIME = _re(r"\b(?:is|are)$|\b(?:was|were|did|does|do|will|would|should)\b"
+            rf"|^(?!.*\b(?:is|are|has|have|says?|shows?|reads?|contains?)\b).*{_NAMED}\b(?:turned|appeared|disappeared|went|came"
+            r"|popped|showed|started|began|stopped|ended|played|finished|loaded|opened|closed|became|got|changed)\b")
 _THAT = _re(r"^(?:(?:it|that)(?: happen(?:ed)?)?|you (?:see|hear|seen|heard|notice) (?:it|that))$")
 
 # One look shows one second. It shows no change, count, order or duration, and several conditions
 # or a second step are not one question.
 _UNFIT = _re(r"[;:!?]|, |\b(?:and|or|then|but|if|unless|while|until|after|before|again|twice|times|every|each|another"
-             r"|seconds?|minutes?|hours?|different|than|more|less|fewer|better|worse|louder|quieter|softer|bigger|larger|smaller"
-             r"|brighter|darker|lighter|higher|lower|longer|shorter|taller|wider|narrower|faster|slower|closer|nearer"
-             r"|stronger|weaker|warmer|hotter|cooler|colder|moving|blinking|flashing|scrolling"
-             r"|i|me|you|your)\b")
+             r"|seconds?|minutes?|hours?|different|than|moving|blinking|flashing|scrolling)\b"
+             # A comparison, but not the name of a thing or a text on the screen: "the page says Better luck".
+             rf"|{_NAMED}(?<!\bsay )(?<!\bsays )(?<!\bshow )(?<!\bshows )(?<!\bread )(?<!\breads )(?<!\bcontains )"
+             r"\b(?:more|less|fewer|better|worse|louder|quieter|softer|bigger|larger|smaller|brighter|darker|lighter|higher"
+             r"|lower|longer|shorter|taller|wider|narrower|faster|slower|closer|nearer|stronger|weaker|warmer|hotter|cooler"
+             r"|colder)\b")
 _VAGUE = _re(r"^(?:it|this|that|they|these|those|he|she|something|anything|everything|nothing|what|to)\b")
 _SOUND = r"(?:music|song|sound|audio|noise|beat|beep|click|tone|tune|track)"
 _SUBJECT = r"(?P<s>(?:the|an?|my|this|that|any|some) \S+(?: \S+)*?|(?!(?:the|an?|my|this|that|any|some) )\S+(?: \S+)*?)"
@@ -126,19 +139,20 @@ def read(text: str) -> Ask | None:
     """What the user wants watched, or asks about the last seconds. None: an ordinary request."""
     heard = " ".join(text.translate(QUOTES).replace('"', " ").split())
     said = TRAIL.sub("", LEAD.sub("", heard))
-    if _END.match(said):
-        return Ask("end", "" if re.search(r"\bwatch(?:ing)?$", said, re.I) else said)
+    if m := _END.match(said):
+        return Ask("end", "" if m["bare"] else m["what"] or "it")
     if m := _WATCH.match(said) or _WATCH_LAST.match(said):
         what = re.sub(r"\bthere's\b", "there is", m["what"], flags=re.I)
-        if re.match(r"you(?:'| (?!see |notice |hear ))", what, re.I):
+        if _OWN_WATCH.search(_SENSE.sub("", what)) or _TIME.search(what):
             return None  # "tell me when you're done" is about Freefall's own work
         found = _statement(what)
         return Ask("watch", found) if found else Ask("unfit")
     rest = _LATELY_FIRST.sub("", _LATELY_LAST.sub("", said))
     lately = rest != said
-    if m := _YES_NO.match(rest):
-        if re.match(r"(?:i|you|we)\b", m["what"], re.I) and not _THAT.match(m["what"]):
-            return None  # "did you click Save just now?" is about Freefall's own work
+    m = _YES_NO.match(rest)
+    if _OWN.search(rest) and not (m and _THAT.match(m["what"])):
+        return None  # "did your click work just now?"
+    if m:
         return Ask("past", m["what"], lately=lately)
     return Ask("unfit", lately=True) if lately and _OPEN.match(rest) else None
 
@@ -153,6 +167,12 @@ def same(asked: str, watched: str) -> bool:
         return True
     said = {_key(asked)} | ({_key(s)} if (s := _statement(asked)) else set())
     return _key(watched) in said
+
+
+def about(thing: str, watched: str) -> bool:
+    """Does "stop looking for (thing)" mean the statement that is watched?"""
+    thing = re.sub(r"\bto\b ?", "", thing)  # "the light to turn red"
+    return same(thing, watched) or set() < set(_key(thing)) <= set(_key(watched))
 
 
 # ------------------------------------------------------------------ one Live session
@@ -320,8 +340,8 @@ class Watch:
         ask, agent = read(speech.text), self.s.live
         if ask is None or not speech.complete:
             return False
-        if ask.kind == "end" and ask.what and self.ask is None:
-            return False  # "stop looking for the Save button": nothing is watched, so it is about something else
+        if ask.kind == "end" and ask.what and not (self.ask and about(ask.what, self.ask.what)):
+            return False  # "stop looking for the Save button", while the light is watched or nothing is
         if ask.kind == "end":
             had = self.ask is not None
             self.drop()
