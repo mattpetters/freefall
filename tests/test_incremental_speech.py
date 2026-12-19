@@ -892,7 +892,8 @@ def test_phrase_rules():
 
 
 @pytest.mark.parametrize("text", ["wait", "hold on", "free fall stop", "scroll down no stop", "click harbor no wait stop",
-                                  "click harbor stop", "circle harbor stop", "click harbor wait", "hold on hold on"])
+                                  "click harbor stop", "circle harbor stop", "click harbor wait", "hold on hold on",
+                                  "circle harbor stop it", "circle harbor cancel", "click harbor stop it", "scroll down wait please"])
 def test_no_stop_waits_for_the_addressee_check(text):
     async def go():
         w = World(busy=True, directed=False)

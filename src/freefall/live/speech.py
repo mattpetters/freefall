@@ -42,7 +42,7 @@ _HOLD = r"(?:wait|hold on|hang on)(?: (?:just )?(?:a|one) (?:second|sec|minute|m
 _WHOLE_STOP = re.compile(rf"(?:(?:ok|okay|hey|oh|please|no|actually|free ?fall|{_HOLD}) )*(?:{_STOP}(?: {_HOLD})*|{_HOLD})(?: please)?")
 _ENDS_IN_HOLD = re.compile(rf"(?:.* )?{_HOLD}(?: please)?")
 _ACTUALLY_STOP = re.compile(rf".*\b(?:actually|{_HOLD}) {_STOP}")
-_TARGET_THEN_STOP = re.compile(rf"(.+?) (?:stop|{_HOLD})")
+_TARGET_THEN_STOP = re.compile(rf"(.+?) (?:{_STOP}|{_HOLD})(?: please)?")
 _ENDS_IN_STOP = re.compile(rf"(?:.* )?{_STOP}")
 # "Click no cancel" without punctuation: a retraction or a button name? "With no stop" is clear.
 _MAYBE_STOP = re.compile(rf".*\b(?<!with )(?<!is )(?<!has )(?<!have )(?<!want )(?<!there's )no {_STOP}")
@@ -95,7 +95,7 @@ def retracts(text: str) -> bool:
 def _command_then_stop(words: str) -> bool:
     """"Okay scroll down a lot stop", "scroll down no stop": no break, so only a whole command may come
     before the stop. A scroll with a place is left out: "... in the bus stop"."""
-    heads = (LEAD.sub("", words[:gap.start()]).removesuffix(" no") for gap in re.finditer(rf" (?=(?:{_STOP}|{_HOLD})$)", words))
+    heads = (LEAD.sub("", words[:gap.start()]).removesuffix(" no") for gap in re.finditer(rf" (?=(?:{_STOP}|{_HOLD})(?: please)?$)", words))
     return any(_COMPLETE.fullmatch(h) or _SCROLL_BY.fullmatch(h) for h in heads)
 
 
