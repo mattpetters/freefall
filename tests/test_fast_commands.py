@@ -124,7 +124,9 @@ def test_shared_fixture_correction():
 
 
 def test_readings_keep_the_longest_label_first():
-    assert readings("No thanks please") == ["No thanks please", "No thanks", "No"]
+    assert readings("No thanks please") == ["No thanks please", "No thanks"]
+    assert readings("No thank you") == ["No thank you"] and readings("No please") == ["No please", "No"]
+    assert readings("Save thanks") == ["Save thanks", "Save"]
     assert readings("Save") == ["Save"] and readings("Thanks") == ["Thanks"]
 
 

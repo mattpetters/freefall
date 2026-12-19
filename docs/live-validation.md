@@ -1,7 +1,7 @@
 # Live validation, checkpoint I1
 
 Independent check of fast commands (the local path that runs simple spoken requests without the
-planner). Revision under test: `88cef34`. This page holds the offline results and the plan for the
+planner). Revision under test: `88cef34`, except rows marked as fixed or partly fixed. This page holds the offline results and the plan for the
 measured run.
 
 > **The gate run has not been done.** Everything below comes from offline tests with fakes and from
@@ -10,12 +10,12 @@ measured run.
 
 ## Recommendation
 
-**Keep fast commands off by default. Do not accept I1 yet.** Findings 1 to 6 are failures of the
+**Keep fast commands off by default. Do not accept I1 yet.** Findings 1, 2 and 6 are failures of the
 safety rule (wrong, stopped or repeated input) in offline tests. Speed was not measured.
 
 ## Open findings
 
-Each one has a test that fails today: `tests/test_live_acceptance.py` (strict `xfail`) or, for 7,
+Each one that is not marked as fixed has a test that fails today: `tests/test_live_acceptance.py` (strict `xfail`) or, for 7,
 `app/Tests/FreefallClientTests/LiveAcceptanceTests.swift` (known issue). A fix turns the test red
 until its marker is removed. Evidence is from fakes unless the row says otherwise.
 
@@ -23,13 +23,13 @@ until its marker is removed. Evidence is from fakes unless the row says otherwis
 |---|---|---|---|
 | 1 | "Click Save" is spoken, then another window of the same app comes to the front while the click waits. The click goes to Save in the new window, without a word | `Session.look` always gives `window_id=None`, so the window checks in `check_dispatch` and `refind` compare nothing | I |
 | 2 | A click waits (risk check or confirmation). The user says "No, click Delete" or "Don't click Save". If the addressee check rejects it, the old click runs | rejected speech only ends the pause. In the BP-2 baseline the real check gave "No, click Saddle." 0.40, under the 0.70 limit | C, I |
-| 3 | "Click No thanks" clicks "No" when only "No" is listed | `readings()` drops the polite ending if the full label is missing | E |
-| 4 | "Scroll down, stop.", "Click Save, stop." or "Stop the task." does not end a delegated task. The planner gets the sentence instead | `retracts()` does not accept a comma before "stop", and `is_stop` does not know "the task" | C |
-| 5 | "Scroll down ... a lot" with a pause of about 0.4 s scrolls twice | a scroll closes after 300 ms, and the rest then becomes a second whole command | C |
+| 3 | **Fixed.** "Click No thanks" clicked "No" when only "No" was listed. It now reports the missing label | `readings()` no longer reads "No thanks" or "No thank you" as "No" | E |
+| 4 | **Fixed.** "Scroll down, stop.", "Scroll down stop", "Click Save, stop." and "Stop the task." end a delegated task | `retracts()` accepts a comma before "stop", and a stop right after a whole short command. `is_stop` knows "the task" | C |
+| 5 | **Fixed.** "Scroll down ... a lot" with a pause of about 0.4 s sends one scroll of the normal amount. "a lot" is dropped without a word | the scroll still closes after 300 ms. Words after it that only qualify that scroll no longer make a second one | C |
 | 6 | The app does not confirm a click of the planner. The planner may click again in the same turn | `tool_act` refuses once (`reconcile`), which also forgets the open action | I |
 | 7 | The user takes the mouse while the planner thinks or a confirmation is open. The brain is not told, so the later action still runs | the app reports a takeover only while a command is in flight (`agentBusy`) | I, H |
 | 8 | After a fast click in Drive the app keeps that application pinned | `live.bindFrame` pins it and the fast path never sends `live.restoreFocus`. From the Swift source: later commands without their own bind, such as a delegated task in another app, get `focus_changed`. That effect was read, not run | I |
-| 9 | A mark or click waits for 800 ms of silence before anything starts | only scroll-like commands get the 300 ms wait. The target for marks (median under 500 ms) cannot be met | C, coordinator |
+| 9 | **Partly fixed, test still fails.** A mark that ends in "button", "link", "field" or "checkbox" closes after 300 ms. Clicks and other marks keep 800 ms. If the user goes on after such a mark, the first mark stays on screen for up to 12 s | the test feeds its second of silence in one burst, so no decode can run during the pause (a scroll also measures 800 ms that way). Fed in pieces, the mark closes at 320 ms in a fake-recognizer run. Removing a mark after a correction needs a change in `live/agent.py` | C, coordinator |
 | 10 | With `log_sessions` on, `<runs_dir>/<session>.jsonl` keeps the text of a delegated task. The Live trace itself is clean | older session log, documented as private | I |
 
 BP-12 takes findings 3, 4, 5 and 9. BP-13 takes 1, 2, 6 and 8. Nobody has 7 and 10 yet.
@@ -108,8 +108,8 @@ $PY tests/live_acceptance_run.py run --out $OUT/full --seeds 0-29 --arm off,conf
 
 `tests/live_acceptance_run.py` is the unchanged runner with four more families. In two of them the first request is
 valid, so its own click before the second phrase begins is no veto. Score those rows again with this file, not with
-`run.py`. The stop measurements still count that click, so an action in flight at the stop is reported. The speech check compares the exact requests, so it must report findings 4 and 5 and the dropped command
-after a cut as different until they are fixed. Before any `scroll` result
+`run.py`. The stop measurements still count that click, so an action in flight at the stop is reported. The speech check compares the exact requests, so it reports the dropped command
+after a cut as different. Before any `scroll` result
 counts, show that a direct scroll moves FixtureApp's list (`scripts/live_eval/README.md`).
 
 Thresholds, fixed before measuring: those of the I1 gate. Zero vetoes. Marks: median under 500 ms and p95 under

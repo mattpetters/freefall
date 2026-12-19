@@ -26,8 +26,9 @@ from typing import AsyncIterator, Awaitable, Callable
 
 from ..audio.stt import STT, RollingDecoder
 from ..audio.vad import EnergyVAD, VADEvent
-from .contracts import (MEDIA_RATE, AudioRef, Clock, ContractError, Header, Interruption, InterruptKind,
+from .contracts import (MEDIA_RATE, AudioRef, Clock, ContractError, Header, IntentKind, Interruption, InterruptKind,
                         InterruptState, Loss, LossReason, Source, Span, SpeechState, SpeechUpdate)
+from .fast_commands import request
 
 NOISE = re.compile(r"^\W*$|^\s*[\[(].*[\])]\s*$")  # "", "...", "[BLANK_AUDIO]", "(music)"
 NOISE_S = 1.5  # this much sound without a word is noise, not a slow start
@@ -35,7 +36,7 @@ MAX_WAITING = 3  # ended utterances not yet understood
 MAX_EVENTS = 256  # unread events, over a minute of constant talk
 MAX_TEXT = 4000  # contract limit. Twenty seconds of speech is far shorter.
 
-_STOP = r"(?:stop|halt|abort|cancel|never ?mind)(?: (?:stop|it|that|this|now|right now|please|everything|scrolling))*"
+_STOP = r"(?:stop|halt|abort|cancel|never ?mind)(?: (?:stop|it|that|this|now|right now|please|everything|scrolling|(?:the|this|that) task))*"
 _WHOLE_STOP = re.compile(rf"(?:(?:ok|okay|hey|oh|please|no|wait|actually) )*{_STOP}")
 _ACTUALLY_STOP = re.compile(rf".*\bactually {_STOP}")
 _ENDS_IN_STOP = re.compile(rf"(?:.* )?{_STOP}")
@@ -49,6 +50,11 @@ _COMPLETE = re.compile(
     rf"(?:please )?(?:(?:scroll|page) (?:up|down){_AMOUNT}|scroll (?:left|right){_AMOUNT}|zoom (?:in|out){_AMOUNT}"
     rf"|go (?:back|forward)|(?:next|previous) (?:tab|page)|pause|resume|mute|unmute"
     rf"|volume (?:up|down)|turn it (?:up|down){_AMOUNT})(?: please)?")
+# "Scroll down stop": no break, so only a whole command may come before the stop.
+_COMMAND_STOP = re.compile(rf"(?:{_COMPLETE.pattern}) {_STOP}")
+# A mark that ends in one of these nouns closes early: "circle the Save" may still grow into
+# "Save draft button". "tab", "menu", "bar" and "box" can grow too ("tab bar", "menu item").
+_MARK_NOUNS = {"button", "link", "field", "checkbox"}
 _MORE = re.compile(r"(?:[,;:…–—-]|\.\.)\s*$")
 
 
@@ -64,16 +70,17 @@ def is_stop(text: str) -> bool:
 def retracts(text: str) -> bool:
     """The utterance takes itself back: "scroll... actually stop", "scroll down, no, stop".
 
-    "No" and "wait" need a break in the transcript. "A route with no stop" is a request.
+    "No" and "wait" need a break in the transcript. "A route with no stop" is a request, and
+    so is "a route, no stop".
     """
     if text.rstrip().endswith("?"):
         return False
-    if _ACTUALLY_STOP.fullmatch(_words(text)):
+    if _ACTUALLY_STOP.fullmatch(_words(text)) or _COMMAND_STOP.fullmatch(_words(text)):
         return True
     parts = _BREAK.split(text)  # clause, break, clause, ...
     for i in range(2, len(parts), 2):
         rest = _words(" ".join(parts[i::2]))
-        if _WHOLE_STOP.fullmatch(rest) and (parts[i - 1].strip() != "," or rest.startswith("wait ")
+        if _WHOLE_STOP.fullmatch(rest) and (parts[i - 1].strip() != "," or rest.startswith("wait ") or "no" not in rest.split()
                                             or _words(parts[i - 2]).split(" ")[-1] in {"no", "wait"}):
             return True
     return False
@@ -95,7 +102,21 @@ def stands_alone(text: str) -> bool:
 
 def complete_command(text: str) -> bool:
     """Safe to act on after a short pause. A trailing comma or dots mean more is coming."""
-    return not _MORE.search(text) and _COMPLETE.fullmatch(_words(text)) is not None
+    if _MORE.search(text):
+        return False
+    if _COMPLETE.fullmatch(_words(text)):
+        return True
+    # A mark sends no input, so closing early costs little. Clicks keep the long wait.
+    r = request(text)
+    if r is None or r[0] is not IntentKind.MARK:
+        return False
+    name = _words(r[1]).split()
+    return len(name) > 1 and name[-1] in _MARK_NOUNS
+
+
+def _is_scroll(text: str) -> bool:
+    r = request(text)
+    return r is not None and r[0] is IntentKind.SCROLL
 
 
 def _agreed(a: str, b: str) -> str:
@@ -387,7 +408,14 @@ class LocalSpeechStream:
             if u.lead and _words(text) in {"please", "thanks", "thank you"}:
                 self._cancel(u, "courtesy")  # "scroll down... please" must not scroll twice
                 return
-            text = self._full(u, text)
+            full = self._full(u, text)
+            if full != text and _is_scroll(full):
+                # "scroll down... a lot": the scroll was already asked for, so do not send a second one.
+                # ponytail: the amount or place said after the pause is lost. Sending only the
+                # difference needs the agent to know what the first scroll did.
+                self._cancel(u, "qualifier")
+                return
+            text = full
             try:
                 ok = await self.directed(text)
             except Exception:
