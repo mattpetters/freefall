@@ -56,7 +56,7 @@ The frame is around the whole picture because the observer cannot say where some
 own statement, never words of the model. Observer answers do not go to the planner or into the user's transcript.
 
 **Sound.** With `live_playback` on and running, the observer hears the target app. Otherwise it hears the microphone.
-It never hears both. If the app sends no sound for 1.5 s, the observer goes on with pictures alone.
+It never hears both. If the target app sends no sound for 1.5 s, the observer goes on with pictures alone.
 App audio goes to the observer and to the sound cue (`acoustics.py`), and nowhere else.
 With `live_playback` on and no observer, only "when the music starts" and similar requests work. Freefall then marks
 the next sudden sound, and says that it cannot tell what kind of sound it is.
@@ -160,7 +160,7 @@ depends on it.
 
 - With audio, a window is one second of unbroken audio. It uses the newest frame
   captured in that second, or up to 0.5 s before it.
-- Without audio, or when no sound came for 1.5 s, each window is one frame. A frame is taken when at least 0.9 s has
+- Without audio, or when an app played nothing for 1.5 s, each window is one frame. A frame is taken when at least 0.9 s has
   passed since the last one taken, so a frame that comes a little early still counts.
 - The span covers the media that was sent. `source_ids` names the one frame that
   was seen, and the audio chunks.

@@ -271,7 +271,7 @@ class Observer:
             self._frames.append((ref, jpeg))
             if self._sound_us is None:
                 self._sound_us = at
-            if at - self._sound_us < SILENT_US:
+            if self.audio is not Source.PLAYBACK or at - self._sound_us < SILENT_US:
                 return True
         # Without audio the frames themselves set the one-second pace.
         if self._last_frame_us is not None and 0 <= at - self._last_frame_us < PACE_US:
