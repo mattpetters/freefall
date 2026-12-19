@@ -21,8 +21,7 @@ The code is `src/freefall/live/watch.py`. The user sets the question by voice:
 | The user says | What happens |
 |---|---|
 | "Tell me when ...", "Let me know when ...", "Mark it when ...", "Notify me when ...", "Watch for ...", "Listen for ..." | Everything after these words is the statement. The observer is asked once a second, for example: `Is this true now: the light turns red?` The answers are yes and no. |
-| "Did the light turn red just now?" | Freefall answers from the observer's own answers of the last 8 seconds. |
-| "Stop watching", "Stop listening", "Cancel the watch", "Stop watch", with any words after them | The request ends. "Stop" also ends it. |
+| "Stop watching", "Stop listening", "Cancel the watch", "Stop watch" as the whole sentence, or "Stop watching for that light" | The request ends. "Stop" also ends it. |
 | Anything else | It goes where it went before, normally to the planner. |
 
 **The choice.** Every question has the same two answers, yes and no, and holds the user's own words. Freefall does not judge
@@ -32,13 +31,13 @@ from the planner or refused clear requests, so the lists are gone. Do not add th
 Rules:
 
 - A request starts only with one of the phrases above, at the start of the sentence ("Hey Freefall" and "can you" may come
-  first). "Click Save when the light turns red" goes to the planner.
-- The end phrases work only while a request runs, or in the minute after its notice. "Stop looking for ..." is never one.
-- A question about the last seconds must name them ("just now", "a few seconds ago"), start with did, was, were, has or
-  have, and use only content words of the watched statement. Every other question goes to the planner.
+  first). It must be one sentence with nothing after it. "Click Save when the light turns red" goes to the planner.
+- The end phrases work only while a request runs, or in the minute after its notice. After "stop watching" or "stop
+  listening", only "for ...", "that ..." or "it ..." may follow. "Stop listening to the music" goes to the planner.
 - One request at a time. A new one replaces the old one. It ends after 5 minutes, or 1 minute after the notice.
 - The first yes is reported once, with the time since then if that is 2 seconds or more.
-- An answer about the last seconds counts only clear answers to the same statement, and says the statement again.
+- After the first yes the model is not asked again, so the planner has the GPU to itself.
+- The observer does not answer questions such as "did the light turn red just now?". They go to the planner, as before.
 - If the speech check was unsure that the user spoke to Freefall, nothing starts and Freefall asks.
 - Requests with "when I said ..." still go to the screen history.
 
@@ -46,9 +45,10 @@ Rules:
 
 - One look shows one second. A statement about change, comparison, count or order ("the music gets louder", "the light
   blinks three times") gets weak answers: wrong ones, or none. Freefall does not warn about this.
+- A sentence with "and", "then", a comma or a second sentence never starts or ends a request. It may hold a second step that only
+  the planner can do. So "tell me when the light is red and green" is not watched. Only ", please" may follow.
 - "Tell me when the meeting is" and "tell me when you're done" also start a request, although they mean something else. The text on
   the screen shows what Freefall watches for. Say "stop watching" to end it.
-- "Did you see it?" does not name the watched thing, so it goes to the planner.
 
 **What appears on the screen.** Nothing is spoken.
 
@@ -57,7 +57,6 @@ Rules:
 | The first yes of the observer | Yes: a frame around the whole picture, 12 s, with the statement | Yes |
 | The next sudden sound from the app (app audio without the observer) | Yes, the same frame | Yes |
 | No, "unknown", an unsure answer | No | No |
-| The answer to "did ... just now?" | No | Yes |
 | Request accepted, ended or expired. Server missing or not answering | No | Yes |
 
 The frame is around the whole picture because the observer cannot say where something is.
@@ -189,7 +188,7 @@ depends on it.
 | Server missing or connection lost | `Abstention(unavailable)`. The next window tries again. |
 | Redirect, HTTP error, oversized or malformed reply, answer not on the list | `Abstention(error)` |
 | Model says "unknown", or is unsure | `Abstention(low_confidence)` |
-| Reply arrives after its expiry (3 s after capture, 8 s in Live) | `Abstention(expired)` |
+| Reply arrives after its expiry (3 s after capture) | `Abstention(expired)` |
 | No usable frame | `Abstention(missing)`. The model is not asked. |
 | macOS reports memory pressure | `Abstention(unavailable)`. The model is not asked. |
 | Audio chunk lost, or its clock jumps | `Loss`, from the start of the dropped audio to the start of the next chunk. Audio from both sides is never joined. |
