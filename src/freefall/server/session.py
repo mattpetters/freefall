@@ -669,11 +669,12 @@ class Session:
                 await self.emit("live.state", on=False, provider=agent.backend.name)
                 await self.report_settings()
 
-    async def ax_query(self):
+    async def ax_query(self, elements=True):
         """Actionable elements of the session's target app (only that app when
-        one is set; the frontmost app only without a target), in frame px."""
+        one is set; the frontmost app only without a target), in frame px.
+        elements=False asks for its windows only, which is quick. An older app answers in full."""
         key = "ax_" + uuid.uuid4().hex
-        reply = await self.request(key, "ax.query", 2.0, query_id=key)
+        reply = await self.request(key, "ax.query", 2.0 if elements else 1.0, query_id=key, **({} if elements else {"elements": False}))
         if not reply:
             return None
         wins = reply.get("windows")

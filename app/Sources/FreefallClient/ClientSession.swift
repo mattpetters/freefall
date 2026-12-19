@@ -313,7 +313,9 @@ public final class ClientSession {
         let t0 = Date()
         axWork.async { [weak self] in
             let app = AXSearch.app(target: target, bound: bound)
-            let ((name, els), window) = AXSearch.inFrontWindow(of: app) { AXSearch.elements(of: app, mapping: mapping) }
+            let ((name, els), window) = AXSearch.inFrontWindow(of: app) {
+                q.elements == false ? (app?.localizedName, []) : AXSearch.elements(of: app, mapping: mapping)
+            }
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -430,8 +432,9 @@ public final class ClientSession {
     private let inputFocus = InputFocus()
     private var frameOwners: [UInt32: NSRunningApplication] = [:]
     private var expectedApp: NSRunningApplication?
-    private var returnApp: NSRunningApplication?
-    private var liveBrowser: NSRunningApplication?
+    var returnApp: NSRunningApplication?
+    var liveBrowser: NSRunningApplication?
+    var activate: (NSRunningApplication) -> Bool = { $0.activate(options: []) }
 
     private var launching: Task<Void, Never>?
 
@@ -518,13 +521,15 @@ public final class ClientSession {
         }
     }
 
-    private func restoreLiveFocus() {
+    /// Release the pinned app. Unless `goBack` is false, also return to the app that was in front
+    /// before a Live turn opened another one. Either way that app is forgotten.
+    private func restoreLiveFocus(goBack: Bool = true) {
         launching?.cancel()
         expectedApp = nil
         defer { returnApp = nil; liveBrowser = nil }
-        guard let previous = returnApp, !previous.isTerminated, let browser = liveBrowser,
+        guard goBack, let previous = returnApp, !previous.isTerminated, let browser = liveBrowser,
               Apps.frontmost == browser else { return }
-        if previous.activate(options: []) {
+        if activate(previous) {
             events.log("Live restored \(previous.localizedName ?? "?")")
         }
     }
@@ -620,7 +625,7 @@ public final class ClientSession {
                 openLiveApp(name, query: query, restore: request["restore"] == "yes")
             }
         case "live.restoreFocus":
-            restoreLiveFocus()
+            restoreLiveFocus(goBack: (try? env.payload([String: String].self))?["restore"] != "no")
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
