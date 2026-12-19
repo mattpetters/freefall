@@ -381,6 +381,8 @@ class LiveAgent:
             ref = self._mic_ref(len(pcm) // 2, ts, seq)
             if ref is None:
                 return  # repeated or overtaken: its time was already reported lost
+            if self.s.watch is not None:
+                self.s.watch.hear(ref, pcm)
         try:
             self.audio_q.put_nowait((ref, pcm))
         except asyncio.QueueFull:
@@ -586,6 +588,8 @@ class LiveAgent:
             s.trace(TraceKind.CANCEL, speech, outcome=Outcome.REJECTED, reason=c.Reason.STALE_GENERATION)
             return
         if s.history is not None and await self._about_the_past(speech):
+            return
+        if s.watch is not None and await s.watch.request(speech):
             return
         with stopwatch() as took:
             intent = self.parser.parse(speech)
