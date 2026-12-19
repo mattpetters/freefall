@@ -9,6 +9,8 @@ public struct MediaFrame: Equatable, Sendable {
         case pcm16 = 0x02
         /// Brain -> client: the live agent's voice, PCM16 24 kHz mono.
         case voice = 0x03
+        /// The target app's sound, PCM16 24 kHz mono (`live.playback.v1`). `ts` is the time of the first sample. Never speech.
+        case playback = 0x04
     }
 
     public static let headerSize = 13

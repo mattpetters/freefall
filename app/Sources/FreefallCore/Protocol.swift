@@ -23,6 +23,7 @@ public enum EventType {
     public static let liveTranscript = "live.transcript"
     public static let liveActivity = "live.activity"
     public static let liveDispatch = "live.dispatch"
+    public static let livePlayback = "live.playback"  // and the app's answer, `LivePlaybackState`
     public static let axQuery = "ax.query"
     public static let sessionCreated = "session.created"
     public static let labelUpdated = "computer.label.updated"
@@ -157,6 +158,24 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
     public var role: String  // user | agent
     public var text: String
     public var final: Bool?
+}
+
+/// `live.playback`: the brain wants the sound of `app`, or no longer wants it.
+public struct LivePlayback: Codable, Equatable, Sendable {
+    public var id: String
+    public var on: Bool
+    public var app: String?
+}
+
+public struct LivePlaybackState: Codable, Equatable, Sendable {
+    public var id: String
+    public var state: String  // on | ended
+    public var reason: String?
+    public init(id: String, state: String, reason: String? = nil) {
+        self.id = id
+        self.state = state
+        self.reason = reason
+    }
 }
 
 public struct LiveActivity: Codable, Equatable, Sendable {
@@ -540,5 +559,5 @@ public enum Freefall {
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"
     public static let capabilities = ["ax.query", "ax.elements", "live", "voice.out", "sound.cues", "live.focus", "live.window", "live.refreshCapture", "live.bindFrame",
-                                      "live.settings.v1", "live.dispatchFence.v1"]
+                                      "live.settings.v1", "live.dispatchFence.v1", "live.playback.v1"]
 }

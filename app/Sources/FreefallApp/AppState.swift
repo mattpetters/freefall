@@ -425,6 +425,7 @@ final class AppState: ObservableObject {
     private func applyLiveSettings() {
         guard let s = session, status == .connected, let request = liveLink.request(liveSettings, in: liveContext),
               let data = try? JSONValue.from(request) else { return }
+        s.playbackApp = request.playback_app
         s.connection.send(Envelope(type: LiveSettingsRequest.event, session: s.sessionID, ts: s.clock.now(), data: data))
         guard !liveLink.unconfirmedOff.isEmpty else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak s] in
