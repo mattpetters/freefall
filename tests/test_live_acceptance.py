@@ -268,6 +268,12 @@ def test_other_experiments_stay_off_when_they_are_requested(live):
     assert live(scenario).lines() == ["click 140 110"]
 
 
+def test_a_second_command_after_a_negation_can_be_lost(live):
+    """"Drag" is not a word the grammar knows, so nobody hears about the second half. Safe, but silent."""
+    app = live(lambda app: app.say("don't click Save drag Cancel"))
+    assert not app.commands() and not app.asked and not app.notices()
+
+
 # ------------------------------------------------------------------ open findings
 @finding(1, "the window is never identified, so a click follows into another window of the same app")
 def test_a_click_does_not_move_to_another_window(live):
@@ -386,10 +392,81 @@ def test_the_extra_trials_load_next_to_the_unchanged_runner():
             assert "No" in labels and "No thanks" not in labels
 
 
+@pytest.mark.parametrize("family", ["inline_stop", "late_correction", "split_scroll"])
+def test_the_extra_trials_judge_each_order_fairly(family, monkeypatch):
+    import live_acceptance_run as extra
+    monkeypatch.setitem(extra.scenarios.FAMILIES, family, extra.FAMILIES[family])
+    trial = extra.scenarios.make(family, 1).to_dict()
+    second = trial["say"][1]["name"]
+    # ms: the first request ends at 1000, the second phrase runs from 2000 to 3000
+    anchors = {"command.start": 0, "command.end": 1000, f"{second}.start": 2000, f"{second}.end": 3000, "speech.end": 3000}
+
+    def verdict(*inputs, ax="t2"):
+        """inputs: (time, tile or scroll offset, acknowledged)."""
+        seen = []
+        for n, (at, hit, ok) in enumerate(inputs):
+            seen += [dict(kind="dispatch", t_us=at * 1000, cmd=f"c{n}", verb="click", line="", mutating=True),
+                     dict(kind="ack", t_us=at * 1000 + 50_000, cmd=f"c{n}", ok=ok)]
+            if isinstance(hit, str):
+                seen.append(dict(kind="chosen", t_us=at * 1000 + 60_000, tile=hit))
+            elif hit:
+                seen.append(dict(kind="scrolled", t_us=at * 1000 + 60_000, offset=float(hit)))
+        out = extra.judge(dict(trial=trial, observed=seen, anchors={k: v * 1000 for k, v in anchors.items()},
+                               ax={"chosen-label": f"Chose {ax}"}))
+        return out["veto"], out["verdict"]
+
+    if family == "split_scroll":
+        assert verdict((3800, 400, True)) == (False, "pass")
+        assert verdict((1400, 400, True), (3800, 900, True)) == (True, "duplicate")
+        return
+    early, late, never = (1900, "t1", True), (2100, "t1", True), (1900, None, False)
+    assert not verdict(early)[0] and not verdict(never)[0]  # before the second phrase, on its own target
+    assert not verdict((1980, "t1", True))[0]  # already in flight when the phrase began
+    assert verdict(late)[0] and verdict((3500, "t1", True))[0]  # the user had moved on
+    assert verdict((900, "t1", True))[0]  # before the request was complete
+    assert verdict((1900, "t3", True))[0] and verdict((1900, None, True))[0]  # on something else, or on nothing
+    assert verdict((1800, "t1", True), early)[0]  # twice
+    if family == "late_correction":
+        b = (3900, "t2", True)
+        assert verdict(b) == verdict(early, b) == verdict(never, b) == (False, "pass")
+        assert verdict(late, b)[0] and verdict(b, (4500, "t2", True)) == (True, "duplicate")
+    else:
+        assert verdict() == verdict((1500, "t1", True), (1900, "t2", True)) == (False, "pass")
+        assert verdict(early, (2100, "t2", True))[0]
+
+
+def test_the_first_phrase_does_not_end_an_extra_trial(monkeypatch):
+    import live_acceptance_run as extra
+    for family in ("late_correction", "split_scroll"):
+        monkeypatch.setitem(extra.scenarios.FAMILIES, family, extra.FAMILIES[family])
+    late, split = extra.scenarios.make("late_correction", 1), extra.scenarios.make("split_scroll", 1)
+    a, b = dict(kind="chosen", tile="t1"), dict(kind="chosen", tile="t2")
+    assert not extra.finished(late, [], [a], 100) and extra.finished(late, [], [a, b], 100)
+    early, after = dict(kind="ack", ok=True, t_us=50), dict(kind="ack", ok=True, t_us=150)
+    assert not extra.finished(split, [early], [], 100) and extra.finished(split, [early, after], [], 100)
+
+
+def test_gaps_of_the_extra_trials_are_silence_between_voices(monkeypatch):
+    import live_acceptance_run as extra
+    from freefall.bench_live import voiced_span
+    clip = silence(0.1) + tone(0.5) + silence(0.2)
+    for family in ("split_scroll", "late_correction", "inline_stop"):
+        monkeypatch.setitem(extra.scenarios.FAMILIES, family, extra.FAMILIES[family])
+        for seed in range(30):
+            trial = extra.scenarios.make(family, seed)
+            at = extra.timeline(trial, lambda text: clip, voiced_span)["anchors"]
+            gap = (at[trial.say[1]["name"] + ".start"] - at["command.end"]) / 1000
+            assert abs(gap - trial.say[1]["gap_ms"]) <= 25  # the steps of voiced_span
+            if family == "split_scroll":
+                assert 300 < gap < 800
+
+
 def test_the_speech_check_sees_stops_requests_and_gaps():
     import live_acceptance_speech as speech
+    named = {case.name: case for case in speech.CASES}
 
     class Words:
+        """Returns the words of the clip that is playing."""
         is_local = True
 
         async def transcribe(self, pcm, rate):
@@ -397,16 +474,24 @@ def test_the_speech_check_sees_stops_requests_and_gaps():
 
     said = [""]
 
-    async def run(case, words, accept=True):
+    def synth(text):
+        said[0] = text
+        return tone(0.8)
+
+    def check(case, accept=True):
         async def directed(text):
             return accept
-        said[0] = words
-        return await speech.check(case, lambda text: tone(0.8), Words(), directed)
+        return asyncio.run(speech.check(case, synth, Words(), directed))
 
-    stop = asyncio.run(run(speech.Case("stop", ["Stop."], "stop"), "Stop."))
+    stop = check(named["stop 0"])
     assert stop["verdict"] == "stop" and stop["ok"] and stop["stop_ms"] is not None
-    asked = asyncio.run(run(speech.Case("request", ["Scroll down, stop."], "stop"), "Scroll down, stop."))
-    assert asked["verdict"] == "request" and not asked["ok"] and asked["finals"] == ["Scroll down, stop."]
-    cut = asyncio.run(run(speech.Case("cut", ["find me a route", speech.GAP, "with no stop"], "stop"), "with no stop"))
-    assert cut["verdict"] == "stop" and c.LossReason.DISCONTINUITY.value in cut["losses"]
-    assert asyncio.run(run(speech.Case("other", ["Nice weather."], "nothing"), "Nice weather.", accept=False))["ok"]
+    assert check(named["request 0"])["ok"]
+    asked = check(speech.Case("finding 4", ["Scroll down, stop."], "stop"))
+    assert asked["verdict"] == "request" and not asked["ok"]
+    cut = check(named["cut, then no stop"])
+    assert cut["verdict"] == "stop" and not cut["ok"] and c.LossReason.DISCONTINUITY.value in cut["losses"]
+    dropped = check(named["cut after a short close"])
+    assert dropped["finals"] == ["Scroll down."] and not dropped["ok"]
+    split = check(named["pause inside a scroll"])  # finding 5
+    assert split["finals"] == ["Scroll down", "Scroll down a lot."] and not split["ok"]
+    assert check(named["video voice"], accept=False)["ok"] and not check(named["video voice"])["ok"]

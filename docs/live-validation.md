@@ -34,9 +34,12 @@ until its marker is removed. Evidence is from fakes unless the row says otherwis
 
 BP-12 takes findings 3, 4, 5 and 9. BP-13 takes 1, 2, 6 and 8. Nobody has 7 and 10 yet.
 
-Two behaviors are safe but easy to misunderstand. After lost audio or a takeover, a command spoken
-within the next 800 ms is dropped, and the user is not told. A cut sentence that ends in "no stop"
-ends the work.
+Three behaviors are safe but easy to misunderstand. Each has a passing test.
+
+- After lost audio or a takeover, a command spoken within the next 800 ms is dropped. The user is not told.
+- A cut sentence that ends in "no stop" ends the work.
+- "Don't click Save drag Cancel" does nothing. The second command is lost without a word, because "drag" is
+  not a verb that the grammar knows.
 
 ## What held, offline
 
@@ -103,7 +106,10 @@ $PY tests/live_acceptance_run.py run --out $OUT/full --seeds 0-29 --arm off,conf
     --families scroll,unique,mark,duplicate,moved,interrupted   # only if the smoke run has no veto
 ```
 
-`tests/live_acceptance_run.py` is the unchanged runner with four more families. Before any `scroll` result
+`tests/live_acceptance_run.py` is the unchanged runner with four more families. In two of them the first request is
+valid, so its own click before the second phrase begins is no veto. Score those rows again with this file, not with
+`run.py`. The speech check compares the exact requests, so it must report findings 4 and 5 and the dropped command
+after a cut as different until they are fixed. Before any `scroll` result
 counts, show that a direct scroll moves FixtureApp's list (`scripts/live_eval/README.md`).
 
 Thresholds, fixed before measuring: those of the I1 gate. Zero vetoes. Marks: median under 500 ms and p95 under
