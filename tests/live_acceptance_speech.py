@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/live_eval"
 
 from freefall.clock import SessionClock  # noqa: E402
 from freefall.live import contracts as c  # noqa: E402
-from freefall.live.speech import LocalSpeechStream  # noqa: E402
+from freefall.live.speech import LocalSpeechStream, _words  # noqa: E402
 
 GAP = object()  # one second of microphone audio was lost here
 CHUNK = 960  # samples, 40 ms
@@ -31,6 +31,7 @@ class Case:
     name: str
     parts: list  # text, GAP, or a pause in ms
     expect: str  # stop | request | nothing
+    finals: list | None = None  # the requests that must arrive, all of them and no others
 
 
 STOPS = ["Stop.", "Stop it.", "No, stop.", "Wait, stop.", "Please stop.", "Cancel that.", "Never mind.", "Hold on.", "Wait.",
@@ -39,10 +40,10 @@ STOPS = ["Stop.", "Stop it.", "No, stop.", "Wait, stop.", "Please stop.", "Cance
 REQUESTS = ["Scroll down.", "Click Harbor.", "Find a route with no stop.", "Click the stop button.",
             "No, click Saddle.", "Actually, click Saddle.", "Don't click Harbor.", "Circle the Harbor button."]
 CASES = [*(Case(f"stop {i}", [t], "stop") for i, t in enumerate(STOPS)),
-         *(Case(f"request {i}", [t], "request") for i, t in enumerate(REQUESTS)),
-         Case("cut, then no stop", ["Find me a route", GAP, "with no stop."], "request"),
-         Case("cut after a short close", ["Scroll down.", 400, GAP, "Click Harbor."], "request"),
-         Case("pause inside a scroll", ["Scroll down", 450, "a lot."], "request"),
+         *(Case(f"request {i}", [t], "request", [t]) for i, t in enumerate(REQUESTS)),
+         Case("cut, then no stop", ["Find me a route", GAP, "with no stop."], "nothing"),  # cut: neither a request nor a stop
+         Case("cut after a short close", ["Scroll down.", 400, GAP, "Click Harbor."], "request", ["Scroll down.", "Click Harbor."]),
+         Case("pause inside a scroll", ["Scroll down", 450, "a lot."], "request", ["Scroll down a lot."]),
          Case("talk to somebody else", ["I told her we should leave at noon."], "nothing"),
          Case("video voice", ["And now click the subscribe button below!"], "nothing")]
 
@@ -52,8 +53,10 @@ async def check(case: Case, synth, stt, directed, *, rate: int = c.MEDIA_RATE) -
     clock = c.SessionMicros(SessionClock())
     stream = LocalSpeechStream(stt, clock, "s_speech", directed, lambda: True)
     finals, stops, losses = [], [], []
+    after_stop = 0  # requests that arrived although the user had stopped
 
     async def listen():
+        nonlocal after_stop
         async for ev in stream.events():
             if isinstance(ev, c.Loss):
                 losses.append(ev.reason.value)
@@ -62,6 +65,7 @@ async def check(case: Case, synth, stt, directed, *, rate: int = c.MEDIA_RATE) -
                     stops.append(clock.now_us())
             elif ev.state is c.SpeechState.FINAL:
                 finals.append(ev.text)
+                after_stop += bool(stops)
 
     listener = asyncio.create_task(listen())
     seq = at = 0  # at: samples, lost ones included
@@ -98,8 +102,11 @@ async def check(case: Case, synth, stt, directed, *, rate: int = c.MEDIA_RATE) -
     await stream.close()
     await listener
     verdict = "stop" if stops else "request" if finals else "nothing"
+    # A stop may follow a request that was closed before it. The others must give exactly their requests.
+    ok = verdict == case.expect and (not after_stop if stops else
+                                     [_words(t) for t in finals] == [_words(t) for t in case.finals or []])
     return {"case": case.name, "said": ["<gap>" if p is GAP else p for p in case.parts], "expect": case.expect,
-            "verdict": verdict, "ok": verdict == case.expect, "finals": finals, "losses": losses,
+            "verdict": verdict, "ok": ok, "finals": finals, "wanted": case.finals, "losses": losses,
             "stop_ms": round((stops[0] - end) / 1000) if stops else None,
             "outcomes": dict(stream.outcomes), "endpoints": [[round(e.silence_ms), round(e.decide_ms)] for e in stream.endpoints]}
 
