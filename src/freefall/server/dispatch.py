@@ -8,6 +8,7 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import Brain
 from ..clock import ActionTiming
+from ..live.trace import Outcome, TraceKind, stopwatch
 from ..commands import ELEMENT_VERBS, MUTATING, POINTER, Command, describe_command, parse_line
 from ..safety.gate import SafetyGate
 
@@ -118,6 +119,7 @@ class WireSink(Executor):
         self.s = session
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
+        self.guard = None  # agent.Ticket of the Live request this input belongs to
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -151,7 +153,23 @@ class WireSink(Executor):
             # The client resolves #N in this table and re-reads the element.
             item["element"] = dict(table=cmd.args["table"], n=cmd.args["el"])
         await s.label("Working")
-        reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        action = dict(action_id=f"action:{s.serial:x}")
+        # Last, because the risk check and the user's confirmation can take a minute.
+        if s.live is not None and (why := await s.live.clear_to_send(self.guard)):
+            s.trace(TraceKind.DISPATCH, outcome=Outcome.REJECTED, reason=self.guard and self.guard.reason, **action)
+            return ExecResult(cmd, error=why)
+        # No await from here until the command is handed over.
+        if self.guard is not None:
+            item["live_generation"] = action["generation"] = self.guard.generation
+            if proposal := self.guard.proposal:
+                item["seq"] = item["frame_seq"] = proposal.frame.header.seq  # where the point was last confirmed
+            if cmd.verb in MUTATING:
+                s.unsettled[s.cmd_id] = cmd.raw
+        s.trace(TraceKind.DISPATCH, self.guard and self.guard.proposal, **{"outcome": Outcome.OK} | action)
+        with stopwatch() as took:
+            reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        done = bool(reply) and reply.get("ok") is True
+        s.trace(TraceKind.ACK, outcome=Outcome.OK if done else Outcome.FAILED, duration_us=took.us, **action)
         if not reply or reply.get("ok") is not True:
             return ExecResult(
                 cmd, error=(reply or {}).get("error") or "no acknowledgement"

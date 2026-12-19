@@ -19,17 +19,24 @@ import re
 import time
 import sys
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
 
 from PIL import Image, ImageChops
 
+from ..act.events import SCROLL_PX_PER_LINE
 from ..commands import POINTER, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
+from . import contracts as c
 from .base import LiveBackend, LiveEvent, Usage
+from .fast_commands import FastCommandParser
+from .local import ASK_DETAIL
 from .resolve import Found, Resolver
+from .targets import LocalTargetResolver, Snapshot
+from .trace import Outcome, TraceKind, stopwatch
 
 LIVE_PROMPT = """You are Freefall, a voice and screen assistant on the user's Mac. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
@@ -110,6 +117,71 @@ REF = re.compile(r'@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 RAW_TOLERANCE_PX = 16
 MARK_TTL_MS = 12_000
 MARKS = {"circle", "box", "arrow", "underline", "text", "clear"}
+
+# Fast commands. None of these four numbers is measured yet.
+MIC_UNCERTAINTY_US = 200_000  # arrival time, not capture time, until timed media (I2)
+FRAME_LAG_US = 300_000  # a frame may land between finding the target again and the last check
+SPEAKING_WAIT_S = 10.0  # how long ready input waits for the user to finish speaking
+TASK_WAIT_S = 30.0  # the same for a delegated task, which ends when a command fails
+REACT_S = 1.5  # how long the screen may take to react to one action
+ATTEMPTS = 3  # nothing was sent by a refused attempt, so trying again is safe
+TURN: ContextVar[int | None] = ContextVar("live_turn", default=None)  # generation of the running tool call
+
+
+class Ticket:
+    """One request's permission to send input. WireSink asks it right before the send."""
+
+    def __init__(self, agent: LiveAgent, generation: int, speech: c.SpeechUpdate | None = None,
+                 intent: c.Intent | None = None, proposal: c.TargetProposal | None = None):
+        self.agent, self.generation = agent, generation
+        self.speech, self.intent, self.proposal = speech, intent, proposal
+        self.reason: c.Reason | None = None  # why it was refused
+        self.sent_t = 0.0
+
+    async def prepare(self) -> None:
+        """What has to be asked again. This may wait, so it decides nothing except a refusal."""
+        s = self.agent.s
+        if self.intent is None:
+            return  # a planner action: tool_act has bound and checked it already
+        if self.proposal:
+            self.reason = await self._refind()
+        if self.reason is None and s.mode == "drive" and "live.bindFrame" in s.capabilities and self.intent.kind is not c.IntentKind.MARK:
+            key = "bind_" + uuid.uuid4().hex
+            newest = s.ring.newest()
+            reply = await s.request(key, "live.bindFrame", 1, query_id=key, seq=str(newest.seq if newest else 0))
+            if (reply or {}).get("status") != "ready":
+                self.reason = c.Reason.TARGET_CHANGED
+
+    async def _refind(self) -> c.Reason | None:
+        old, newest = self.proposal, self.agent.s.newest_ref()
+        if newest is None:
+            return c.Reason.MISSING
+        new = await self.agent.targets.refind(old, newest)
+        if isinstance(new, c.Abstention):
+            return new.reason
+        if new.box != old.box:
+            return c.Reason.GEOMETRY_CHANGED  # the command names a point where it no longer is
+        self.proposal = new
+        return None
+
+    def refusal(self) -> c.Reason | None:
+        """The last word. It never waits, so nothing can change under it."""
+        s, stream = self.agent.s, self.agent.backend.stream
+        if self.reason is None:
+            if stream is None or stream.generation != self.generation:
+                self.reason = c.Reason.STALE_GENERATION
+            elif stream.paused:
+                self.reason = c.Reason.PAUSED
+            elif self.intent:
+                state = c.DispatchState(session=s.id, generation=stream.generation, now_us=self.agent.clock.now_us(),
+                                        paused=False, newest=s.newest_ref())
+                no = c.check_dispatch(self.speech, self.intent, self.proposal, state, max_frame_lag_us=FRAME_LAG_US)
+                if no is None and (state.newest is None  # an untargeted scroll also needs a live screen
+                                   or state.now_us - state.newest.header.span.end_us > c.MAX_FRAME_AGE_US):
+                    no = c.Abstention(reason=c.Reason.EXPIRED)
+                self.reason = no.reason if no else None
+            self.sent_t = s.clock.now()
+        return self.reason
 
 
 @dataclass
@@ -193,7 +265,7 @@ class LiveAgent:
         self.recoveries = 0
         self.tasks: set[asyncio.Task] = set()
         self.loops: list[asyncio.Task] = []
-        self.audio_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=500)
+        self.audio_q: asyncio.Queue[tuple[c.AudioRef | None, bytes]] = asyncio.Queue(maxsize=500)
         self.act_lock = asyncio.Lock()
         self.last_act_t: float | None = None
         self.agent_text = ""
@@ -203,6 +275,17 @@ class LiveAgent:
         self.input_error = None
         self.expected_app = ""
         self.pending_text = None
+        # Fast commands (use_fast). Everything below is idle while `fast` is False.
+        self.fast = False
+        self.clock = c.SessionMicros(session.clock)
+        self.parser = FastCommandParser()
+        self.targets = LocalTargetResolver(session.id, self.clock, session.look)  # no OCR reader yet: accessibility only
+        self.watchers: set[asyncio.Task] = set()  # work that is not input, so it does not count as busy
+        self.hearing: asyncio.Task | None = None
+        self.looking: asyncio.Task | None = None
+        self.told: tuple[int, bool] | None = None  # (generation, paused) as the app last heard it
+        self.spoken: set[str] = set()  # utterances whose start is traced
+        self.mic_seq = self.mic_samples = 0
 
     @property
     def in_local_desktop(self) -> bool:
@@ -244,6 +327,9 @@ class LiveAgent:
     async def close(self) -> None:
         self.closed = True
         self.cancel_tools()
+        for t in self.watchers:
+            t.cancel()
+        await self.use_fast(False)
         for t in self.loops:
             t.cancel()
         await asyncio.gather(*self.loops, return_exceptions=True)
@@ -253,22 +339,328 @@ class LiveAgent:
         for t in list(self.tasks):
             t.cancel()
 
+    async def halt(self, why: c.InterruptKind, *, heard: bool = False) -> None:
+        """Stop button, takeover or a spoken stop: queued work is dead, and no model is asked."""
+        self.cancel_tools()
+        if not self.fast:
+            if getattr(self.backend, "cues_enabled", False):
+                self.backend.stop_input()
+            return
+        if heard:
+            self.backend.disarm()
+        else:
+            self.backend.stop_input()
+            self.s.trace(TraceKind.CANCEL, source=c.Source.INPUT, reason=c.Reason(why.value),
+                         generation=self.backend.stream.generation)
+        self.targets.clear()
+        await self._publish()
+
     def feed_audio(self, pcm: bytes) -> None:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
+        # Counted before the queue, so a chunk dropped by a full queue shows up as a gap.
+        ref = self._mic_ref(len(pcm) // 2) if self.fast and pcm else None
         try:
-            self.audio_q.put_nowait(pcm)
+            self.audio_q.put_nowait((ref, pcm))
         except asyncio.QueueFull:
             pass
+
+    def _mic_ref(self, samples: int) -> c.AudioRef:
+        now = self.clock.now_us()
+        span = c.Span(start_us=max(0, now - samples * 1_000_000 // c.MEDIA_RATE), end_us=now)
+        ref = c.AudioRef(
+            header=c.Header(session=self.s.id, source=c.Source.MIC, seq=self.mic_seq, span=span,
+                            uncertainty_us=MIC_UNCERTAINTY_US, basis=c.Basis.RECEIPT, received_us=now),
+            rate=c.MEDIA_RATE, first_sample=self.mic_samples, samples=samples)
+        self.mic_seq += 1
+        self.mic_samples += samples
+        return ref
+
+    # ----------------------------------------------------------- fast commands
+    async def use_fast(self, on: bool) -> None:
+        """Switch the local speech and command path. Off means its work has ended and its
+        memory is gone when this returns. Live itself goes on either way."""
+        if on == self.fast or (on and not getattr(self.backend, "filters_speech", False)):
+            return
+        work = [*self.tasks, *self.watchers]
+        for t in work:
+            t.cancel()
+        self.backend.cancel_turn()
+        await asyncio.gather(*work, return_exceptions=True)  # before the checks go away with the switch
+        if on:
+            self.fast = True
+            self.hearing = asyncio.create_task(self._listen(self.backend.start_stream(self.clock, self.s.id, self._busy)))
+            await self._publish()
+            return
+        self.fast = False
+        await self.backend.stop_stream()
+        if self.hearing:
+            self.hearing.cancel()
+            await asyncio.gather(self.hearing, return_exceptions=True)
+        self.targets.clear()
+        self.s.frame_refs.clear()
+        self.s.unsettled.clear()
+        self.spoken.clear()
+        self.told = None
+        if "live.dispatchFence.v1" in self.s.capabilities:
+            await self.s.emit("live.dispatch", generation=None, paused=False)
+
+    def _busy(self) -> bool:
+        job = self.s.job
+        return bool(self.tasks) or self.backend.working() or bool(job and not job.done())
+
+    async def _publish(self) -> None:
+        """Tell the app which generation may act, so it can refuse a command already on its way."""
+        stream = self.backend.stream
+        now = (stream.generation, stream.paused) if stream else None
+        if now is None or now == self.told:
+            return
+        before, self.told = self.told, now
+        if "live.dispatchFence.v1" in self.s.capabilities:
+            await self.s.emit("live.dispatch", generation=now[0], paused=now[1])
+        if now[1] != bool(before and before[1]):
+            await self.s.emit("live.activity", who="user", active=now[1])
+
+    async def clear_to_send(self, ticket: Ticket | None) -> str | None:
+        """None when input may leave now, else why not. A delegated task has no ticket: it
+        waits while the user speaks, and only a stop ends it."""
+        if not self.fast:
+            if ticket:
+                ticket.reason = c.Reason.STALE_GENERATION
+            return "superseded" if ticket else None
+        if not await self._quiet(SPEAKING_WAIT_S if ticket else TASK_WAIT_S):
+            if ticket:
+                ticket.reason = c.Reason.TIMEOUT
+            return "paused"
+        if ticket is None:
+            return None
+        await ticket.prepare()
+        await self._publish()  # the app must know this generation before its first command
+        no = ticket.refusal()
+        return {c.Reason.PAUSED: "paused", c.Reason.STALE_GENERATION: "superseded"}.get(no, f"not sent: {no}") if no else None
+
+    async def _quiet(self, limit: float) -> bool:
+        """Wait until nobody may be interrupting."""
+        end = time.monotonic() + limit
+        while self.fast and self.backend.stream.paused:
+            if time.monotonic() >= end:
+                return False
+            await asyncio.sleep(0.02)
+        return self.fast
+
+    async def _listen(self, stream) -> None:
+        async for ev in stream.events():
+            try:
+                await self._on_speech(ev)
+            except Exception as exc:
+                self.metrics.errors.append(type(exc).__name__)  # its message could quote speech
+
+    async def _on_speech(self, ev) -> None:
+        s = self.s
+        if isinstance(ev, c.Loss):
+            s.trace(TraceKind.DROP, ev)
+            if ev.reason is c.LossReason.DISCONNECT:
+                await self._notice("The speech-to-text server is not answering.")
+        elif isinstance(ev, c.Interruption):
+            if ev.state is c.InterruptState.CONFIRMED:
+                s.trace(TraceKind.CANCEL, ev, reason=c.Reason(ev.kind.value))
+                self.metrics.interrupts += 1
+                self.backend.cancel_turn()
+                self.cancel_tools()
+                await self._publish()
+                await s.emit("live.activity", who="agent", active=False, interrupted=True)
+                if ev.kind is c.InterruptKind.STOP:
+                    await s.stop(heard=True)
+            else:
+                await self._publish()
+                if ev.state is c.InterruptState.SUSPECTED and (self.looking is None or self.looking.done()):
+                    self.looking = self._watch(self._look_around())
+        else:
+            if ev.utterance_id not in self.spoken and ev.state is not c.SpeechState.CANCELLED:
+                self.spoken.add(ev.utterance_id)
+                s.trace(TraceKind.SPEECH_START, ev)
+            if ev.state in (c.SpeechState.FINAL, c.SpeechState.CANCELLED):
+                self.spoken.discard(ev.utterance_id)
+            s.trace({c.SpeechState.FINAL: TraceKind.SPEECH_END, c.SpeechState.CANCELLED: TraceKind.CANCEL}.get(
+                ev.state, TraceKind.PARTIAL), ev)
+            if ev.state is c.SpeechState.FINAL:
+                await self._publish()
+                await self._request(ev)
+
+    def _watch(self, work) -> asyncio.Task:
+        t = asyncio.create_task(work)
+        self.watchers.add(t)
+        t.add_done_callback(self.watchers.discard)
+        return t
+
+    async def _look_around(self) -> None:
+        """Remember what is on screen while the user speaks: "click that Save button" is about
+        those moments. With a target app the element tables arrive by themselves."""
+        if "ax.elements" in self.s.capabilities and self.s.target_app:
+            return
+        seen = None
+        while self.fast and self.backend.stream.paused:
+            ref = self.s.newest_ref()
+            if ref is not None and ref.header.seq != seen:
+                seen = ref.header.seq
+                snap = await self.s.look(ref)
+                if snap is not None and snap.elements is not None:
+                    self.targets.observe(snap)
+            await asyncio.sleep(0.2)
+
+    def saw_elements(self, table) -> None:
+        """A new element table, read for the frame it names."""
+        if not self.fast or table is None:
+            return
+        frame = next((f for f in self.s.ring.latest(8) if f.seq == table.frame_seq), None)
+        if frame is not None:
+            self.targets.observe(Snapshot.of_table(self.s.frame_ref(frame), None, table))
+
+    async def _notice(self, text: str) -> None:
+        await self.s.emit("live.transcript", role="agent", text=text, final=True)
+
+    async def _request(self, speech: c.SpeechUpdate) -> None:
+        """One finished, directed request: a local command, the planner, or a question."""
+        s = self.s
+        if speech.generation != self.backend.current:
+            s.trace(TraceKind.CANCEL, speech, outcome=Outcome.REJECTED, reason=c.Reason.STALE_GENERATION)
+            return
+        with stopwatch() as took:
+            intent = self.parser.parse(speech)
+        s.trace(TraceKind.INTENT, intent, duration_us=took.us, route="grammar",
+                generation=speech.generation, utterance_id=speech.utterance_id)
+        if isinstance(intent, c.Intent) and (intent.kind is c.IntentKind.PLAN or speech.text in self.backend.doubtful):
+            self.backend.plan(speech.text, speech.generation)  # shows the transcript once it is accepted
+            return
+        self.user_text = speech.text
+        await s.emit("live.transcript", role="user", text=speech.text[-400:], final=True)
+        if isinstance(intent, c.Intent):
+            t = asyncio.create_task(self._run_fast(speech, intent))
+            self.tasks.add(t)
+            t.add_done_callback(self.tasks.discard)
+        elif intent.reason is c.Reason.STOP:
+            await s.stop(heard=True)
+        elif intent.reason is c.Reason.INCOMPLETE and not speech.complete:
+            self.backend.ask(speech.text)
+            await self._notice(ASK_DETAIL)
+
+    async def _run_fast(self, speech: c.SpeechUpdate, intent: c.Intent) -> None:
+        """Do one simple command. It acts at most once: only a refused attempt is repeated."""
+        s, kind = self.s, intent.kind
+        async with self.act_lock:
+            if kind is not c.IntentKind.MARK and not await s.reconcile():
+                await self._notice("I can't tell if the last action finished. Check the screen, then ask again.")
+                return
+            found, reason = False, c.Reason.MISSING
+            for _ in range(ATTEMPTS):
+                proposal = None
+                if intent.target:
+                    proposal = await self._find(intent)
+                    if isinstance(proposal, c.Abstention):
+                        reason, n = proposal.reason, proposal.candidates
+                        if reason is c.Reason.UNAVAILABLE and not n:
+                            await asyncio.sleep(0.05)  # the screen moved on while we looked
+                            continue
+                        if reason is c.Reason.AMBIGUOUS:
+                            await self._notice(f"I see {n} matches for that. Which one do you mean?")
+                            return
+                        break
+                    found = True
+                ticket = Ticket(self, speech.generation, speech, intent, proposal)
+                if kind is c.IntentKind.MARK:
+                    if await self.clear_to_send(ticket) is None:
+                        await self._mark(ticket.proposal)
+                        return
+                else:
+                    if await self._send(ticket):
+                        return
+                if ticket.reason is None or ticket.reason is c.Reason.STALE_GENERATION:
+                    return  # refused by the safety gate or the app, or the user moved on
+                if ticket.reason is c.Reason.TIMEOUT:
+                    await self._notice("I waited for you to finish speaking, so nothing was sent.")
+                    return
+                reason = ticket.reason
+            if found or not intent.target:
+                await self._notice("The screen changed before I could do that. Nothing was sent. Please ask again.")
+            elif reason in (c.Reason.TARGET_CHANGED, c.Reason.EXPIRED):
+                await self._notice("The window changed while you were speaking. Please ask again.")
+            elif speech.generation == self.backend.current:
+                # Nothing was sent. The planner can see what accessibility does not list.
+                self.backend.plan(speech.text, speech.generation)
+
+    async def _find(self, intent: c.Intent) -> c.TargetProposal | c.Abstention:
+        newest = self.s.newest_ref()
+        if newest is None:
+            return c.Abstention(reason=c.Reason.UNAVAILABLE)
+        with stopwatch() as took:
+            result = await self.targets.propose(intent, newest)
+        self.s.trace(TraceKind.BIND, result, duration_us=took.us, generation=intent.generation, intent_id=intent.id)
+        return result
+
+    async def _mark(self, p: c.TargetProposal) -> None:
+        b = p.box
+        self.s.trace(TraceKind.DISPATCH, p)
+        await self.s.emit("ink.draw", shape="box", color="#ff6233", ttl_ms=MARK_TTL_MS,
+                          params={"x": b.x0, "y": b.y0, "w": b.x1 - b.x0, "h": b.y1 - b.y0})
+
+    async def _send(self, ticket: Ticket) -> bool:
+        """One click or scroll through the normal path: safety gate, confirmation, ticket, app.
+        True when it ended here, False when nothing was sent."""
+        s, intent = self.s, ticket.intent
+        frame = s.ring.newest()
+        if frame is None:
+            ticket.reason = c.Reason.MISSING
+            return False
+        x, y = frame.width // 2, frame.height // 2
+        if b := ticket.proposal and ticket.proposal.box:
+            x, y = int((b.x0 + b.x1) / 2), int((b.y0 + b.y1) / 2)
+        elif not s.target_app and s.ax_query and "ax.query" in s.capabilities:
+            await s.ax_query()  # the window in front, which need not be in the middle of the screen
+            if s.ax_windows and len(s.ax_windows[0]) == 4:
+                wx, wy, w, h = s.ax_windows[0]
+                x, y = min(max(wx + w // 2, 0), frame.width - 1), min(max(wy + h // 2, 0), frame.height - 1)
+        if intent.kind is c.IntentKind.SCROLL:
+            line = f"scroll {x} {y} {intent.dx * SCROLL_PX_PER_LINE} {intent.dy * SCROLL_PX_PER_LINE}"
+        else:
+            line = f"click {x} {y}"
+        out = await s.live_act([line], guard=ticket)
+        status = out[-1] if out else "no result"
+        if not status.endswith((" (ok)", " (ok, simulated)", " (ok, simulated, would ask user)")):
+            if ticket.reason is None:
+                if status.endswith(("(error: paused)", "(error: superseded)")):  # the app's own last check
+                    ticket.reason = c.Reason.PAUSED if "paused" in status else c.Reason.STALE_GENERATION
+                else:
+                    self.metrics.errors.append("fast command not done")
+                    await self._notice("The app did not confirm that. Check the screen before you ask again." if s.unsettled
+                                       else "That did not work. Nothing else was tried.")
+            return False
+        self.last_act_t = s.clock.now()
+        self.backend.history += [{"role": "user", "content": ticket.speech.text}, {"role": "assistant", "content": "Done."}]
+        if s.mode != "dry-run":
+            await self._reacted(ticket.sent_t)
+        return True
+
+    async def _reacted(self, since: float) -> None:
+        # ponytail: any visible change counts, so a blinking caret can pass for success.
+        # Compare the area around the target if that turns out to hide failures.
+        with stopwatch() as took:
+            frame = await self.s.ring.wait_change_after(since, REACT_S)
+        if frame is None:
+            self.s.trace(TraceKind.VERIFY, outcome=Outcome.ABSTAIN, reason=c.Reason.TIMEOUT, duration_us=took.us)
+            await self._notice("I did that, but the screen did not change.")
+        else:
+            self.s.trace(TraceKind.VERIFY, self.s.frame_ref(frame), outcome=Outcome.OK, duration_us=took.us)
 
     # ------------------------------------------------------------------- pumps
     async def _audio(self) -> None:
         while True:
-            pcm = await self.audio_q.get()
-            if pcm is None:
-                return
+            ref, pcm = await self.audio_q.get()
             self.metrics.audio_s += len(pcm) / 2 / 24000
             if voiced(pcm):
                 self.last_voice_t = self.s.clock.now()
+            if self.fast:
+                if ref is not None:  # None: heard before the switch
+                    self.backend.stream.feed(ref, pcm)
+                continue
             await self.backend.send_audio(pcm, 24000)
 
     def frame_gap(self) -> float:
@@ -347,6 +739,8 @@ class LiveAgent:
             self.tasks.add(t)
             t.add_done_callback(self.tasks.discard)
         elif ev.kind == "transcript_in":
+            if self._stale(ev):
+                return
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             routed = getattr(self.backend, "cues_enabled", False)
             if routed and ev.final:
@@ -371,7 +765,7 @@ class LiveAgent:
                         self.restore_after_turn = False
                         return
                     await self.backend.send_frame(self.s.ring.newest())
-                if not self.closed:
+                if not self.closed and not self._stale(ev):
                     self.backend._start_turn(ev.text)
             if ev.final and self.in_local_desktop:
                 print(f"Live transcript received chars={len(self.user_text)} playback={self.restore_after_turn}", file=sys.stderr, flush=True)
@@ -385,6 +779,7 @@ class LiveAgent:
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
+            s.trace(TraceKind.SPEECH_START if ev.active else TraceKind.SPEECH_END, source=c.Source.MIC)
             if ev.active and not self.backend.name.startswith("local:"):
                 self.user_text = ""
             await s.emit("live.activity", who="user", active=ev.active)
@@ -408,8 +803,17 @@ class LiveAgent:
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
 
+    def _stale(self, ev: LiveEvent) -> bool:
+        return self.fast and ev.generation != self.backend.current
+
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:
+        if self._stale(ev):  # a late planner reply to a request that was stopped or corrected
+            self.s.trace(TraceKind.CANCEL, outcome=Outcome.REJECTED, reason=c.Reason.STALE_GENERATION,
+                         generation=ev.generation, route="planner")
+            await self._reply(ev, {"ok": False, "error": "superseded"})
+            return
+        TURN.set(ev.generation)
         t0 = self.s.clock.now()
         self.last_tool_t = t0
         handler = {"open_app": self.tool_open_app, "act": self.tool_act, "find": self.tool_find, "check": self.tool_check, "draw": self.tool_draw, "say": self.tool_say, "task": self.tool_task}.get(ev.name)
@@ -631,6 +1035,8 @@ class LiveAgent:
         async with self.act_lock:
             if self.input_error:
                 return {"ok": False, "error": self.input_error, "terminal": True}
+            if self.fast and not await self.s.reconcile():
+                return await self._observe_again("an interrupted action may or may not have happened")
             if self.restore_after_turn and not await self.s.ring.wait_first(8):
                 return {"ok": False, "error": "No visible window"}
             visual = self.in_local_desktop and getattr(self.backend, "visual_loop", False)
@@ -678,7 +1084,11 @@ class LiveAgent:
                         self.input_error = err
                         print(f"Live blocked input: {err}", file=sys.stderr, flush=True)
                         return {"ok": False, "done": done, "error": err, "terminal": True}
-                out = await self.s.live_act([resolved])
+                if self.fast:
+                    turn = TURN.get()
+                    out = await self.s.live_act([resolved], guard=Ticket(self, self.backend.current if turn is None else turn))
+                else:
+                    out = await self.s.live_act([resolved])
                 status = out[-1] if out else "no result"
                 done.append(status)
                 self.last_act_t = self.s.clock.now()
@@ -716,6 +1126,8 @@ class LiveAgent:
         if p is None:
             return {"ok": False, "error": "no answer"}
         answer = "yes" if p >= 0.5 else "no"
+        self.s.trace(TraceKind.VERIFY, outcome=Outcome.OK if p >= 0.5 else Outcome.FAILED, confidence=min(max(p, 0), 1),
+                     frame_id=f"screen:{frame.seq:x}")
         if self.in_local_desktop:
             print(f"Live check frame={frame.seq} answer={answer} p={p}", file=sys.stderr, flush=True)
         return {"ok": True, "answer": answer, "probability": round(p, 2)}
@@ -778,9 +1190,12 @@ class LiveAgent:
                 t = await s.start(text)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
-            watcher = asyncio.create_task(self._watch_delegate(t["task_id"]))
-            self.tasks.add(watcher)
-            watcher.add_done_callback(self.tasks.discard)
+            if self.fast:  # a correction ends the turn, not the delegated task or the note about it
+                self._watch(self._watch_delegate(t["task_id"]))
+            else:
+                watcher = asyncio.create_task(self._watch_delegate(t["task_id"]))
+                self.tasks.add(watcher)
+                watcher.add_done_callback(self.tasks.discard)
             return {"ok": True, "task_id": t["task_id"], "state": t["state"], "note": "the planner is working; you will get a note when it ends"}
         if op == "add":
             t = s.tasks.add(text)
