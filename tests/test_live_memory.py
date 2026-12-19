@@ -10,7 +10,7 @@ from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from freefall.live import contracts as c
 from freefall.live.history import ScreenHistory, is_bookmark, past
@@ -544,10 +544,12 @@ class Screen:
         self.clock.set(ms * 1000)
         self.seq += 1
         b = BytesIO()
-        Image.new("RGB", (64, 40), color).save(b, "JPEG")
+        im = color if isinstance(color, Image.Image) else Image.new("RGB", (64, 40), color)
+        im.save(b, "JPEG")
         head = c.Header(session="s", source=c.Source.SCREEN, seq=self.seq, span=c.Span(start_us=ms * 1000, end_us=ms * 1000),
                         uncertainty_us=50_000, basis=c.Basis.CLIENT, received_us=ms * 1000)
-        ref = c.FrameRef(**dict(header=head, width=64, height=40, display_id=1, geometry_rev=1, target_rev=1) | ref)
+        ref = c.FrameRef(**dict(header=head, width=im.width, height=im.height, display_id=1, geometry_rev=1,
+                                target_rev=1) | ref)
         self.t.add_frame(ref, b.getvalue())
         self.t.revise(ref, noticed)
         return self
@@ -579,6 +581,42 @@ def test_a_change_that_the_app_did_not_notice_has_no_time():
     s = Screen().at(1000, "red")
     s.clock.set(1_900_000)
     assert s.shown(1300, 140) is R.LOW_CONFIDENCE  # no next sighting yet
+
+
+def drawn(*shapes, size=(1280, 800)):
+    """A gray screen with coloured boxes and discs, drawn large and shrunk so that edges are soft, as on a Mac."""
+    im = Image.new("RGB", (size[0] * 2, size[1] * 2), (200, 200, 200))
+    d = ImageDraw.Draw(im)
+    for kind, box, color in shapes:
+        getattr(d, kind)([2 * v for v in box], fill=color)
+    return im.resize(size, Image.Resampling.LANCZOS)
+
+
+def shown_between(first, then, noticed):
+    """What was on screen at 1450 ms: `first` was seen at 0 and 1000 ms, `then` at 1900 ms with one noticed box."""
+    s = Screen()
+    everywhere = c.Box(x0=0.0, y0=0.0, x1=1280.0, y1=800.0)
+    s.at(0, first, everywhere).at(1000, first, None).at(1900, then, noticed).at(2400, then, None)
+    return s.shown(1450, 140)
+
+
+LIGHT = (600, 360, 680, 440)
+CORNERS = [("rectangle", (100, 100, 140, 120), "black"), ("rectangle", (1100, 700, 1140, 720), "black")]
+
+
+def test_a_missed_change_inside_a_noticed_box_has_no_time():
+    """The light turned green unseen. Later, changes in two corners put one box around it."""
+    around = c.Box(x0=100.0, y0=100.0, x1=1140.0, y1=720.0)
+    red, green = ("ellipse", LIGHT, "red"), ("ellipse", LIGHT, (0, 128, 0))
+    assert shown_between(drawn(red), drawn(green, *CORNERS), around) is R.GAP
+    assert shown_between(drawn(red), drawn(red, *CORNERS), around) == [1, 2]  # the light did not change
+
+
+@pytest.mark.parametrize("before, after", [("black", "red"), ("black", "blue"), ("red", "yellow"), ("white", "green"),
+                                           ("black", "white")])
+def test_a_bright_change_has_a_time_in_spite_of_its_soft_edge(before, after):
+    box = c.Box(x0=600.0, y0=360.0, x1=680.0, y1=440.0)
+    assert shown_between(drawn(("ellipse", LIGHT, before)), drawn(("ellipse", LIGHT, after)), box) == [1, 2]
 
 
 def test_holes_moves_and_privacy_make_the_picture_unknown():

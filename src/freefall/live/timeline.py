@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from io import BytesIO
 from typing import Sequence
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFilter
 
 from ..capture.gate import downscale, encode_jpeg, fit_size
 from .contracts import (
@@ -33,6 +33,10 @@ from .contracts import (
 MAX_PIXELS = 16_000_000  # same limit as Session.media
 PRINT_EDGE = 320  # long edge of the copy used to compare two frames
 DIFFERENT = [255 if v > 12 else 0 for v in range(256)] * 3  # above JPEG noise, per color channel
+# The brightness in which the app looks for changes (FrameGate.swift). It needs a step of more than 6.
+# Two more here, because JPEG and shrinking move a value a little.
+APP_LUMA = (77 / 256, 150 / 256, 29 / 256, 0)
+APP_SEES = [255 if v > 8 else 0 for v in range(256)]
 OBSERVED, HELD = 1.0, 0.9  # confidence: seen directly, or unchanged between two sightings
 
 
@@ -213,8 +217,8 @@ class Timeline:
         equal ones the picture counts as unchanged. Between two different ones it depends on who
         saw the change: the app sends a change that it notices within `every_us` (4 frames a second),
         so the old picture was there until then. It misses some changes (equal brightness, or small),
-        and those arrive up to a second late with the next heartbeat. Then, and while there is no next
-        sighting, nobody knows. `source_ids` names every frame that showed the picture.
+        and those arrive up to a second late, with a heartbeat or with another change. If `_noticed`
+        finds such a part, and while there is no next sighting, nobody knows. `source_ids` names every frame that showed the picture.
         """
         # ponytail: 4 frames a second is the app's setting, not a promise. If the app can be slower,
         # it must report its rate, or a change that came late is dated too late here.
@@ -368,9 +372,20 @@ class Timeline:
 
     @staticmethod
     def _noticed(a: _Entry, b: _Entry) -> bool:
-        """Did the app see everything that differs between these two frames, so that `b` came right after it?"""
+        """Could the app see what differs between these two frames, so that `b` came right after it?
+
+        False if it reported no change, if something differs outside its box, or if any part inside
+        differs too little in the app's brightness. Not certain when True: the box surrounds all that
+        the app noticed, so a small bright detail between its sample points, or a faint change right
+        at the edge of a noticed one, may have come earlier."""
         box = b.noticed
-        if box is None:
+        if box is None or a.print.size != b.print.size:
+            return False
+        red, green, blue = ImageChops.difference(a.print, b.print).point(DIFFERENT).split()
+        differs = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+        seen = ImageChops.difference(a.print.convert("L", APP_LUMA), b.print.convert("L", APP_LUMA)).point(APP_SEES)
+        # The soft edge of a bright change is faint too: 2 pixels here are one JPEG block of a 1280 pixel frame.
+        if ImageChops.subtract(differs, seen.filter(ImageFilter.MaxFilter(5))).getbbox():
             return False
         # The app compares a grid of points and this compares a small copy, so edges differ a little.
         m = 16 + b.ref.width / b.print.width
