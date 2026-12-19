@@ -25,6 +25,7 @@ obs = observer.create(
     SessionMicros(session_clock), session_id,
     "What color is the status light?", ["red", "green"],
     audio=Source.PLAYBACK,  # or Source.MIC, or None for frames only
+    numbers=observer_numbers,  # one itertools.count(1) per session
 )
 obs.offer_frame(frame_ref, jpeg)  # after the privacy guard. False = not taken
 obs.offer_audio(audio_ref, pcm)   # only the source named above is accepted
@@ -38,6 +39,9 @@ obs.resume()
 await obs.close()
 ```
 
+Keep one `itertools.count(1)` for each session, and pass it to every observer in that
+session. Without it, a second observer repeats the IDs of the first.
+
 Call it from the event loop. Offers never wait for the model. For tests, pass
 `ReplayTransport([Reply("red", 0.9), TimeoutError()])` to `Observer` directly.
 
@@ -48,7 +52,8 @@ depends on it.
 
 - With audio, a window is one second of unbroken audio. It uses the newest frame
   captured in that second, or up to 0.5 s before it.
-- Without audio, the first frame of each second is the window.
+- Without audio, each window is one frame. A frame is taken when at least 0.9 s has
+  passed since the last one taken, so a frame that comes a little early still counts.
 - The span covers the media that was sent. `source_ids` names the one frame that
   was seen, and the audio chunks.
 - **One frame a second misses short changes.** A 200 ms flash usually falls
@@ -69,7 +74,7 @@ depends on it.
 | Reply arrives after its expiry (3 s after capture) | `Abstention(expired)` |
 | No usable frame | `Abstention(missing)`. The model is not asked. |
 | macOS reports memory pressure | `Abstention(unavailable)`. The model is not asked. |
-| Audio chunk lost, or its clock jumps | `Loss`. Audio from both sides is never joined. |
+| Audio chunk lost, or its clock jumps | `Loss`, from the start of the dropped audio to the start of the next chunk. Audio from both sides is never joined. |
 | Nobody reads the answers | The newest 32 are kept. |
 
 Every `Loss` has source `observer`. It means that the observer skipped that time.
@@ -132,15 +137,23 @@ Raw output is in the bullpen briefs folder: `BP-7-measure-2.json`.
 | Restart right after, files cached | `/health` said ready after 2.3 s. No request was sent to confirm it. |
 | First answer | 292 ms after its window ended |
 | Color of a large square, 4 choices | 30 of 30 right. Median 201 ms, 95th percentile 213 ms. |
-| Tone or silence, 1 s of app audio with a frame | 16 answered, all right. 14 dropped as unsure. |
+| Tone or silence, 1 s of app audio with a frame | 16 answered, all right. 14 dropped as unsure. **Silence was probably never reported**, see below. |
 | 200 ms red flash, frames at 4 per second | 30 of 30 right about the frame it saw. It saw 6 of 30 flashes, as one frame a second predicts. |
 | Server memory | 6.4 GB now, 8.06 GB peak |
 | Media written to disk | None found under the temporary folders or the server folder. |
 | Planner slowdown | Not measured. The Qwen4 server crashed before the first planner request returned. |
 
-The dropped sound answers were correct but unsure. For example, a silent second
-got "silence" with probability 0.54, under the 0.6 limit. The model also ends
-each answer with `<|tts_eos|>`, which the observer removes before it matches
+The sound trial played 16 tones and 14 silences. The numbers fit a model that
+answered every tone and no silence. A model that always said "tone" would also get 16
+right. The saved output does not show which windows were dropped, so this trial does
+not show that the observer can report silence. In a separate request by hand, a silent
+second got "silence" with probability 0.54, under the 0.6 limit. `measure.py` now
+counts each kind of window separately, so the next run will settle it.
+
+After these trials, the handling of lost audio, early frames and answer text changed.
+The request to the model did not. The trials have not been repeated.
+
+The model ends each answer with `<|tts_eos|>`, which the observer removes before it matches
 the answer.
 
 ## Measuring
