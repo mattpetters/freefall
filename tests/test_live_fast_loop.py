@@ -1,0 +1,512 @@
+"""Fast commands through the real session, agent, backend and speech stream (checkpoint I1).
+
+The app is a stand-in that speaks the wire protocol. Speech is a tone, and the
+recognizer returns the scripted words. No model, microphone, screen or input.
+"""
+import asyncio
+import json
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+from freefall.config import Config
+from freefall.decide.base import Answer
+from freefall.live import contracts as c
+from freefall.live.base import LiveEvent
+from freefall.live.local import LocalLiveBackend
+from freefall.live.trace import read_trace
+from freefall.server.session import HEADER, Session
+from test_live import silence, tone
+
+APP_CAPS = ["ax.query", "live", "live.bindFrame", "live.settings.v1", "live.dispatchFence.v1"]
+SAVE = dict(role="AXButton", title="Save", x=100, y=100, w=80, h=20)
+DELETE = [dict(role="AXButton", title="Delete", x=x, y=200, w=80, h=20) for x in (100, 400)]
+
+
+def button_at(x, title="Save"):
+    return dict(SAVE, title=title, x=x)
+
+
+class App:
+    """The client side of one connection, and the planner and recognizer behind the brain."""
+
+    remote_address = ("127.0.0.1", 5000)
+    is_local = True  # the recognizer, so it also decodes while the user speaks
+
+    def __init__(self, tmp_path, *, mode="background", caps=APP_CAPS, elements=(SAVE, *DELETE), filtered=0.95, **cfg):
+        self.sent, self.elements, self.reply = [], list(elements), lambda cmd: {"ok": True}
+        self.approve, self.reacts, self.seq, self.said = True, True, 0, ""
+        self.asked, self.answers, self.gate = [], [], None
+        self.mode, self.caps, self.p = mode, caps, filtered
+        self.cfg = Config(provider="custom:qwen4", decider="local", grounder="", runs_dir=str(tmp_path),
+                          log_sessions=True, **cfg)
+        self.s = Session(self.cfg, self)
+
+    # -- what the brain calls
+    async def send(self, msg):
+        m = json.loads(msg)
+        self.sent.append((m["type"], m["data"]))
+        asyncio.get_running_loop().create_task(self.answer(m["type"], m["data"]))
+
+    async def answer(self, kind, d):
+        if kind == "computer.commands":
+            for cmd in d["cmds"]:
+                if (r := self.reply(cmd)) is not None:
+                    await self.result(cmd, r)
+        elif kind == "ax.query":
+            await self.tell("ax.result", query_id=d["query_id"], elements=self.elements, frame=[640, 400],
+                            windows=[[0, 0, 640, 400]])
+        elif kind == "live.bindFrame":
+            await self.tell("live.focusResult", query_id=d["query_id"], status="ready")
+        elif kind == "confirm.request" and self.approve is not None:
+            await self.tell("confirm.reply", confirm_id=d["confirm_id"], approved=self.approve)
+
+    async def result(self, cmd, r):
+        await self.tell("computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=0.0, **r)])
+        if r["ok"] and self.reacts:
+            self.frame("white")
+
+    async def transcribe(self, pcm, rate):
+        return self.said
+
+    async def decide(self, questions, text="", images=None):
+        return [Answer(q.name, q.kind, probability=self.p) for q in questions]
+
+    async def chat(self, messages, tools):
+        self.asked.append(messages)
+        if self.gate:
+            await self.gate.wait()
+        return {"choices": [{"message": self.answers.pop(0) if self.answers else {"content": "Planned."}}]}
+
+    # -- what the app does
+    async def tell(self, kind, **d):
+        await self.s.receive(json.dumps({"type": kind, "data": d}))
+
+    def frame(self, color="black", size=(640, 400)):
+        self.seq += 1
+        b = BytesIO()
+        Image.new("RGB", size, color).save(b, "JPEG")
+        self.s.media(HEADER.pack(1, 0.0, self.seq) + b.getvalue())
+
+    async def start(self, monkeypatch, fast=True):
+        self.backend = LocalLiveBackend("custom:qwen4", self.cfg, chat=self.chat, stt=self)
+        if self.p is not None:
+            self.backend.speech_filter = self
+        monkeypatch.setattr("freefall.live.make_backend", lambda *a, **k: self.backend)
+        await self.s.create(dict(displays=[dict(id=1)], modes=[self.mode], mode=self.mode, drive_consent=True,
+                                 capabilities=self.caps))
+        if fast is not None:
+            await self.tell("live.settings", rev=1, settings={"live_fast_commands": fast})
+        self.frame()
+        self.screen = asyncio.create_task(self.heartbeat())
+        await self.tell("live.start")
+        return self
+
+    async def heartbeat(self):
+        while True:
+            await asyncio.sleep(0.2)
+            self.frame()
+
+    def hear(self, pcm):
+        for i in range(0, len(pcm), 1920):
+            self.s.media(bytes([2]) + b"\0" * 12 + pcm[i : i + 1920])
+
+    async def say(self, text, wait=True):
+        self.said = text
+        for pcm in (tone(0.4), tone(0.4), silence(1.0)):
+            self.hear(pcm)
+            await asyncio.sleep(0.05)  # the start of speech is known before its end, as in life
+        if wait:
+            await self.idle()
+
+    async def idle(self):
+        agent = self.s.live
+        for _ in range(400):
+            await asyncio.sleep(0.01)
+            if not (agent.tasks or self.backend.working() or self.backend.stream and self.backend.stream._live):
+                await asyncio.sleep(0.03)
+                if not (agent.tasks or self.backend.working()):
+                    return
+        raise AssertionError("Live did not settle")
+
+    async def until(self, test):
+        for _ in range(300):
+            if test():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("it did not happen")
+
+    def commands(self):
+        return [cmd for kind, d in self.sent if kind == "computer.commands" for cmd in d["cmds"]]
+
+    def lines(self):
+        return [cmd["line"] for cmd in self.commands()]
+
+    def notices(self):
+        return [d["text"] for kind, d in self.sent if kind == "live.transcript" and d["role"] == "agent"]
+
+    def of(self, kind):
+        return [d for k, d in self.sent if k == kind]
+
+    async def end(self):
+        self.screen.cancel()
+        await self.s.close()
+
+    def trace(self):
+        path, = Path(self.cfg.runs_dir).glob("live-trace/*.jsonl")
+        return path.read_text()
+
+
+def call(name="act", **args):
+    return {"tool_calls": [{"id": f"call-{name}", "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+
+@pytest.fixture
+def live(tmp_path, monkeypatch):
+    """live(scenario, **app options): run one scenario against a started app."""
+    def run(scenario, fast=True, **options):
+        async def main():
+            app = await App(tmp_path, **options).start(monkeypatch, fast)
+            try:
+                await scenario(app)
+            finally:
+                await app.end()
+            return app
+        return asyncio.run(asyncio.wait_for(main(), 40))
+    return run
+
+
+# ------------------------------------------------------------------ fast path
+@pytest.mark.parametrize("mode", ["dry-run", "background", "drive"])
+def test_simple_commands_run_without_the_planner_in_every_mode(live, mode):
+    async def scenario(app):
+        await app.say("click the Save button")
+        await app.say("scroll down")
+
+    app = live(scenario, mode=mode)
+    assert app.lines() == ["click 140 110", "scroll 320 200 0 400"]
+    assert not app.asked  # no planner call
+    first, second = app.commands()
+    assert first["mode"] == second["mode"] == mode
+    assert first["live_generation"] < second["live_generation"]
+    assert bool(app.of("live.bindFrame")) == (mode == "drive")
+    # The app knew each generation before its first command.
+    told = [i for i, (k, d) in enumerate(app.sent) if k == "live.dispatch" and d["generation"] == second["live_generation"]]
+    assert told[0] < [i for i, (k, d) in enumerate(app.sent) if k == "computer.commands"][1]
+
+
+def test_the_trace_follows_one_command_and_holds_no_private_text(live):
+    app = live(lambda app: app.say("click the Save button"))
+    text = app.trace()
+    records = list(read_trace(text.splitlines()))
+    kinds = [r.kind.value for r in records]
+    order = ["speech_start", "partial", "speech_end", "intent", "bind", "dispatch", "ack", "verify"]
+    assert [k for k in dict.fromkeys(kinds) if k in order] == order
+    dispatch = next(r for r in records if r.kind == "dispatch")
+    ack = next(r for r in records if r.kind == "ack")
+    assert dispatch.action_id == ack.action_id and dispatch.target_id and dispatch.generation == ack.generation
+    assert "save" not in text.lower() and "button" not in text.lower()
+
+
+def test_marks_are_drawn_and_never_send_input(live):
+    app = live(lambda app: app.say("highlight Save"))
+    ink, = app.of("ink.draw")
+    assert ink["params"] == dict(x=100.0, y=100.0, w=80.0, h=20.0) and not app.commands()
+
+
+def test_two_matches_ask_and_no_match_goes_to_the_planner(live):
+    async def scenario(app):
+        await app.say("click Delete")
+        assert "2 matches" in app.notices()[-1] and not app.asked
+        await app.say("click Export")
+
+    app = live(scenario)
+    assert len(app.asked) == 1 and not app.commands()
+
+
+def test_borderline_speech_and_requests_that_do_not_fit_go_to_the_planner(live):
+    async def scenario(app):
+        await app.say("open my calendar and find the next meeting")
+        app.backend.cues_enabled = True  # the router reviews what the filter is not sure about
+        app.p = 0.6
+        app.backend._route = lambda *a: routed.append(a[0]) or asyncio.sleep(0)
+        await app.say("click Save")
+
+    routed = []
+    app = live(scenario)
+    assert len(app.asked) == 1 and routed == ["click Save"] and not app.commands()
+
+
+def test_a_command_that_changes_nothing_says_so_and_is_not_repeated(live):
+    async def scenario(app):
+        app.reacts = False
+        app.screen.cancel()
+        app.frame()
+        await app.say("scroll down")
+
+    app = live(scenario)
+    assert len(app.commands()) == 1 and "did not change" in app.notices()[-1]
+
+
+# ------------------------------------------------- interruption and the last check
+def test_a_spoken_stop_during_confirmation_beats_a_late_yes(live):
+    async def scenario(app):
+        app.approve = None
+        app.elements = [button_at(100, "Delete")]
+        await app.say("click Delete", wait=False)
+        await app.until(lambda: app.of("confirm.request"))
+        ask, = app.of("confirm.request")
+        await app.say("stop", wait=False)
+        await app.until(lambda: ("computer.label.updated", {"label": "Paused"}) in app.sent)
+        await app.tell("confirm.reply", confirm_id=ask["confirm_id"], approved=True)
+        await app.idle()
+
+    app = live(risky(scenario))
+    assert not app.commands() and not app.asked
+
+
+def risky(scenario):
+    """Every click needs the user's yes."""
+    async def run(app):
+        from freefall.safety.gate import SafetyGate, Verdict
+
+        async def assess(self, cmd, frame=None, context=""):
+            return Verdict("confirm", "test")
+        old, SafetyGate.assess = SafetyGate.assess, assess
+        try:
+            await scenario(app)
+        finally:
+            SafetyGate.assess = old
+    return run
+
+
+def test_a_target_that_moves_during_confirmation_is_not_clicked_at_its_old_place(live):
+    async def scenario(app):
+        app.approve = None
+        await app.say("click Save", wait=False)
+        await app.until(lambda: app.of("confirm.request"))
+        app.elements = [button_at(300)]
+        app.frame("gray")
+        app.approve = True  # for the second attempt
+        await app.tell("confirm.reply", confirm_id=app.of("confirm.request")[0]["confirm_id"], approved=True)
+        await app.idle()
+
+    app = live(risky(scenario))
+    assert app.lines() == ["click 340 110"]  # asked again for the new place, and only that was sent
+    assert len(app.of("confirm.request")) == 2
+
+
+def test_input_waits_while_the_user_may_be_interrupting_and_resumes_after_noise(live):
+    async def scenario(app):
+        app.approve = None
+        await app.say("click Save", wait=False)
+        await app.until(lambda: app.of("confirm.request"))
+        app.said = "[noise]"
+        app.hear(tone(0.3))
+        await app.until(lambda: app.backend.stream.paused)
+        app.approve = True
+        await app.tell("confirm.reply", confirm_id=app.of("confirm.request")[0]["confirm_id"], approved=True)
+        await asyncio.sleep(0.3)
+        assert app.backend.stream.paused and not app.commands()
+        assert app.of("live.dispatch")[-1]["paused"] is True
+        app.hear(silence(1.0))
+        await app.idle()
+
+    app = live(risky(scenario))
+    assert app.lines() == ["click 140 110"] and app.of("live.dispatch")[-1]["paused"] is False
+
+
+@pytest.mark.parametrize("scope", ["user-input", "escape"])
+def test_takeover_kills_a_delayed_planner_reply(live, scope):
+    async def scenario(app):
+        app.gate, app.answers = asyncio.Event(), [call(lines=['click @"Save"'])]
+        await app.say("save this and close the window", wait=False)
+        await app.until(lambda: app.asked)
+        generation = app.backend.stream.generation
+        agent = app.s.live
+        await app.tell("computer.input.nack", scope=scope, cmd_ids=[], released=[])
+        app.gate.set()
+        if scope == "user-input":
+            # The reply had already been queued as a tool call when the user took over.
+            app.backend.q.put_nowait(LiveEvent("tool_call", call_id="late", name="act",
+                                               args={"lines": ['click @"Save"']}, generation=generation))
+            await asyncio.sleep(0.2)
+            assert app.backend.stream.generation > generation
+        else:
+            assert app.s.live is None and not agent.fast
+
+    app = live(scenario)
+    assert not app.commands()
+    reasons = [r.reason for r in read_trace(app.trace().splitlines()) if r.kind == "cancel"]
+    assert ("takeover" if scope == "user-input" else "stop") in reasons
+    assert ("stale_generation" in reasons) == (scope == "user-input")
+
+
+def test_a_correction_replaces_the_planner_turn_and_tells_it_what_is_unknown(live):
+    async def scenario(app):
+        app.reply = lambda cmd: None  # posted, but the app has not answered yet
+        app.answers = [call(lines=['click @"Save"']), {"content": "Looked first."}]
+        await app.say("save this and close the window", wait=False)
+        await app.until(app.commands)
+        sent, = app.commands()
+        await app.say("open my calendar and find the next meeting", wait=False)
+        await app.until(lambda: len(app.asked) == 2)
+        await app.idle()
+        answer = next(m for m in app.asked[1] if m["role"] == "tool")
+        assert "may already have happened" in answer["content"]
+        assert app.s.unsettled == {sent["cmd_id"]: sent["line"]}
+        await app.tell("computer.command.results", results=[dict(cmd_id=sent["cmd_id"], ok=True, at=0.0)])
+        assert not app.s.unsettled
+
+    app = live(scenario, mode="background")
+    assert len(app.commands()) == 1
+
+
+@pytest.mark.parametrize("reports", [True, False])
+def test_an_interrupted_action_is_settled_before_the_next_one(live, reports):
+    async def scenario(app):
+        app.reply = lambda cmd: None
+        await app.say("click Save", wait=False)
+        await app.until(app.commands)
+        first, = app.commands()
+        app.reply = lambda cmd: {"ok": True}
+        await app.say("scroll down", wait=False)
+        await app.until(lambda: len(app.of("live.dispatch")) > 2)
+        if reports:  # what ClientSession.settle sends for a command that was cut off
+            await app.tell("computer.command.results", results=[dict(cmd_id=first["cmd_id"], ok=False, error="superseded", at=0.0)])
+        await app.idle()
+        if not reports:
+            assert len(app.commands()) == 1 and "can't tell" in app.notices()[-1]
+            await app.say("scroll down")  # the user looked and asked again
+
+    app = live(scenario)
+    assert app.lines() == ["click 140 110", "scroll 320 200 0 400"]
+
+
+def test_the_apps_own_refusal_is_retried_only_when_nothing_was_sent(live):
+    refusals = [{"ok": False, "error": "paused"}]
+
+    async def scenario(app):
+        app.reply = lambda cmd: refusals.pop() if refusals else {"ok": True}
+        await app.say("click Save")
+        app.reply = lambda cmd: {"ok": False, "error": "focus_changed"}
+        await app.say("click Save")
+
+    app = live(scenario)
+    assert len(app.commands()) == 3 and "did not work" in app.notices()[-1]
+
+
+def test_dead_speech_recognition_stops_work_and_says_why(live):
+    async def scenario(app):
+        async def fail(pcm, rate):
+            raise ConnectionError
+        app.transcribe = fail
+        await app.say("click Save", wait=False)
+        await app.until(app.notices)
+
+    app = live(scenario)
+    assert "speech-to-text" in app.notices()[0] and not app.commands()
+
+
+def test_lost_microphone_audio_is_a_gap_and_not_a_command(live):
+    async def scenario(app):
+        app.said = "delete it"
+        app.hear(tone(0.5))
+        await asyncio.sleep(0.05)
+        app.s.live.mic_samples += 24_000  # a full queue drops chunks after counting them
+        app.hear(tone(0.3) + silence(1.0))
+        await app.idle()
+
+    app = live(scenario)
+    assert not app.commands() and not app.asked
+    assert "discontinuity" in app.trace()
+
+
+# ------------------------------------------------------------ switch and rollback
+def test_switched_off_the_old_path_runs_and_nothing_new_is_sent(live):
+    async def scenario(app):
+        app.answers = [call(lines=['click @"Save"'])]
+        await app.say("click the Save button", wait=False)
+        await app.until(lambda: len(app.asked) >= 2)
+        await app.idle()
+
+    app = live(scenario, fast=None, caps=["ax.query", "live", "live.bindFrame"])
+    assert app.lines() == ["click 140 110"] and "live_generation" not in app.commands()[0]
+    assert not {"live.settings", "live.dispatch"} & {k for k, _ in app.sent}
+    assert app.backend.stream is None and not app.s.frame_refs and not app.s.unsettled
+    kinds = {r.kind.value for r in read_trace(app.trace().splitlines())}
+    assert {"speech_start", "speech_end", "planner", "dispatch", "ack"} <= kinds  # the baseline can be compared
+
+
+def test_the_report_says_what_runs_and_off_means_gone(live):
+    def state(app):
+        r = app.of("live.settings")[-1]
+        f = r["features"]["live_fast_commands"]
+        return r["rev"], f["state"], f["reason"]
+
+    async def scenario(app):
+        seen = [(r["rev"], r["features"]["live_fast_commands"]["state"]) for r in app.of("live.settings")]
+        assert seen == [(0, "off"), (1, "ready"), (1, "on")]
+        app.gate = asyncio.Event()
+        await app.say("save this and close the window", wait=False)
+        await app.until(lambda: app.asked)
+        await app.tell("live.settings", rev=-1, settings={})  # malformed: answered, nothing changes
+        assert state(app) == (1, "on", "")
+        await app.tell("live.settings", rev=2, settings={"live_fast_commands": False})
+        assert state(app) == (2, "off", "")
+        agent = app.s.live
+        assert app.backend.stream is None and not agent.tasks and not app.backend.working() and agent.hearing.done()
+        assert not (agent.targets._seen or agent.watchers or app.s.frame_refs)
+        assert app.of("live.dispatch")[-1] == {"generation": None, "paused": False}
+        await app.tell("live.settings", rev=1, settings={"live_fast_commands": True})  # late and older
+        assert state(app) == (2, "off", "")
+        app.gate = None
+        await app.say("click the Save button", wait=False)  # Live goes on, as before
+        await app.until(lambda: len(app.asked) == 2)
+        await app.tell("live.settings", rev=3, settings={"live_fast_commands": True, "live_timeline": True})
+        assert state(app) == (3, "on", "")
+        timeline = app.of("live.settings")[-1]["features"]["live_timeline"]
+        assert timeline == {"state": "unavailable", "reason": "unsupported"}
+        app.sent.clear()
+        await app.say("click the Save button")
+        assert app.lines() == ["click 140 110"]
+        await app.tell("live.stop")
+        assert state(app) == (3, "ready", "")
+
+    live(scenario)
+
+
+def test_without_an_addressee_check_fast_commands_stay_off(live):
+    async def scenario(app):
+        assert app.of("live.settings")[-1]["features"]["live_fast_commands"] == {"state": "unavailable", "reason": "missing"}
+        await app.say("click Save", wait=False)
+        await app.until(lambda: app.asked)
+
+    assert not live(scenario, filtered=None).commands()
+
+
+def test_frame_identity_changes_only_with_the_captured_area():
+    s = Session(Config(provider="fake:scripted", decider="local"))
+    s.live = SimpleNamespace(fast=True)
+    app = SimpleNamespace(s=s, seq=0)
+
+    def show(size=(640, 400), **meta):
+        App.frame(app, size=size)
+        if meta:
+            asyncio.run(s.receive(json.dumps({"type": "media.frame.meta", "data": {"seq": app.seq, **meta}})))
+        ref = s.newest_ref()
+        assert s.newest_ref() is ref
+        return ref.geometry_rev, ref.target_rev
+
+    area = dict(display=1, scale=2.0, region=[0, 0, 640, 400])
+    first = show(**area)
+    assert show(**area) == first
+    moved = show(**area | {"region": [50, 0, 640, 400]})
+    assert moved[0] > first[0] and moved[1] == first[1]
+    assert show(size=(800, 400))[0] > moved[0]
+    asyncio.run(s.receive(json.dumps({"type": "client.state", "data": {"frontmost_app": "Mail"}})))
+    assert show()[1] > first[1]
+    assert isinstance(s.newest_ref(), c.FrameRef)

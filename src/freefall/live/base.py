@@ -69,6 +69,7 @@ class LiveEvent:
     audio: bytes = b""
     active: bool = False
     usage: Usage | None = None
+    generation: int | None = None  # the request it belongs to, with fast commands on
 
 
 class LiveBackend(Protocol):

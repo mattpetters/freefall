@@ -5,9 +5,11 @@ import json
 import math
 import re
 import struct
+import sys
 import uuid
 from dataclasses import asdict
 from io import BytesIO
+from pathlib import Path
 
 from PIL import Image
 
@@ -15,15 +17,25 @@ from ..audio.stt import make_stt
 from ..brain import BrainConfig
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
+from ..config import live_report, live_request
 from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..tasks import TaskStore
 from ..elements import ElementStore
+from ..live import contracts as c
+from ..live.targets import Snapshot
+from ..live.trace import TraceWriter
 from ..types import Frame
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
+CAP_SETTINGS = "live.settings.v1"  # the app shows and changes the experimental switches
+CAP_FENCE = "live.dispatchFence.v1"  # the app checks the generation itself and reports interrupted commands
+AX_LIMIT = 300  # AXSearch.elements stops here, so a longer list may be cut
+# Frames and sound are timed by their arrival until timed media is wired in (checkpoint I2).
+# ponytail: a guess at encoding plus transport, not a measurement.
+RECEIPT_UNCERTAINTY_US = 200_000
 
 
 def plain_error(error):
@@ -93,11 +105,38 @@ class Session:
         self.elements = ElementStore()  # accessibility element tables (ax.elements)
         self.guard_refresh = None
         self.guard_stopped = False
+        self.live_request = cfg.live_request(loopback=self.loopback(), target_app=None)
+        self.tracer = None  # redacted Live trace, only with log_sessions
+        self.unsettled = {}  # cmd_id -> line: Live input sent, with no result yet
+        self.frame_refs = {}  # seq -> (place, FrameRef), only while fast commands run
+        self.frame_place = None
+        self.geometry_rev = self.target_rev = 0
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
+
+    def loopback(self):
+        """Does this client connection stay on this Mac?"""
+        peer = getattr(self.ws, "remote_address", None)
+        return self.ws is None or bool(peer) and peer[0] in ("127.0.0.1", "::1")
+
+    def trace(self, kind, event=None, **fields):
+        if self.tracer is not None:
+            self.tracer.emit(kind, event, **fields)
+
+    def open_trace(self):
+        if self.tracer is not None or not getattr(self.cfg, "log_sessions", False):
+            return
+        path = Path(self.cfg.runs_dir) / "live-trace" / f"{self.id}.jsonl"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.trace_file = path.open("a", encoding="utf-8")
+        except OSError as exc:  # tracing must not stop Live
+            print(f"Live trace unavailable: {type(exc).__name__}", file=sys.stderr, flush=True)
+            return
+        self.tracer = TraceWriter(self.trace_file, self.id, c.SessionMicros(self.clock))
 
     async def emit(self, kind, **data):
         if self.ws is not None:
@@ -173,6 +212,7 @@ class Session:
         if target is not None and not (isinstance(target, str) and len(target) <= 256 and target.isprintable()):
             raise ValueError("invalid target_app")
         self.target_app = target if isinstance(target, str) and target.strip() else None
+        self.live_request = self.cfg.live_request(loopback=self.loopback(), target_app=self.target_app)
         await self.emit(
             "session.created",
             session=self.id,
@@ -181,6 +221,87 @@ class Session:
             decider=self.cfg.decider,
         )
         await self.emit("computer.label.updated", label=self.status)
+        await self.report_settings()
+
+    # ------------------------------------------------ experimental Live switches
+    async def report_settings(self):
+        """Tell the app what really runs. Older apps never hear of it."""
+        if CAP_SETTINGS not in self.capabilities:
+            return
+        states = {}
+        if self.live is not None and self.live.fast:
+            states[c.FAST_COMMANDS] = ("on", "")
+        elif self.live_request.allowed[c.FAST_COMMANDS]:
+            # Local Live without an addressee check lacks something. A cloud service hears and plans by itself.
+            local = hasattr(self.live.backend, "filters_speech") if self.live else False
+            why = c.Reason.MISSING if local else c.Reason.UNSUPPORTED
+            states[c.FAST_COMMANDS] = ("ready", "") if self.live is None else ("unavailable", why.value)
+        await self.emit("live.settings", **live_report(self.live_request, states))
+
+    async def change_settings(self, data):
+        try:
+            request = live_request(data, loopback=self.loopback(), target_app=self.target_app)
+        except ValueError:
+            request = self.live_request  # no report could answer it: keep what runs
+        if request.rev > self.live_request.rev:
+            self.live_request = request
+            if self.live is not None:
+                await self.live.use_fast(request.allowed[c.FAST_COMMANDS])
+        await self.report_settings()
+
+    # ------------------------------------------------- frames as contract events
+    def frame_ref(self, f):
+        """The identity of one admitted frame. Asking again gives the same one, unless
+        its metadata arrived in between and showed that the capture area had changed."""
+        m = f.meta
+        place = (f.width, f.height, m.get("display"), m.get("scale"), str(m.get("region")), m.get("windows"))
+        if "scale" not in m and self.frame_place and self.frame_place[:2] == place[:2]:
+            place = self.frame_place  # metadata follows the frame: assume no change until it says so
+        known = self.frame_refs.get(f.seq)
+        if known and known[0] == place:
+            return known[1]
+        if place != self.frame_place:
+            self.geometry_rev += 1
+            self.frame_place = place
+        at = c.to_us(f.t)
+        ref = c.FrameRef(
+            header=c.Header(session=self.id, source=c.Source.SCREEN, seq=f.seq, span=c.Span(start_us=at, end_us=at),
+                            uncertainty_us=RECEIPT_UNCERTAINTY_US, basis=c.Basis.RECEIPT, received_us=at),
+            width=f.width, height=f.height, display_id=m.get("display") or 0,
+            geometry_rev=self.geometry_rev, target_rev=self.target_rev)
+        self.frame_refs[f.seq] = place, ref
+        while len(self.frame_refs) > 64:
+            del self.frame_refs[next(iter(self.frame_refs))]
+        return ref
+
+    def newest_ref(self):
+        f = self.ring.newest()
+        return None if f is None else self.frame_ref(f)
+
+    async def look(self, ref):
+        """What accessibility says about the screen in `ref` (targets.Look)."""
+        if self.target_app and "ax.elements" in self.capabilities:
+            table = await self.elements.wait_for(ref.header.seq, ref.width, ref.height)
+            return Snapshot.of_table(ref, None, table)
+        if "ax.query" not in self.capabilities:
+            return Snapshot(ref, None, None)
+        els = await self.ax_query()
+        new = self.newest_ref()
+        # The app answers for its own latest frame. That is as good as `ref` only while nothing moved.
+        if els is None or new is None or (new.geometry_rev, new.target_rev) != (ref.geometry_rev, ref.target_rev) or (
+                self.ax_frame not in (None, [ref.width, ref.height])):
+            return None
+        return Snapshot(ref, None, els, truncated=len(els) >= AX_LIMIT)
+
+    async def reconcile(self, timeout=1.0):
+        """Wait for the results of Live input that was interrupted after it was sent.
+        False: nobody can say whether it happened, so it must not simply be repeated."""
+        end = self.clock.now() + (timeout if CAP_FENCE in self.capabilities else 0)
+        while self.unsettled and self.clock.now() < end:
+            await asyncio.sleep(0.02)
+        known = not self.unsettled
+        self.unsettled.clear()
+        return known
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
@@ -238,6 +359,8 @@ class Session:
             ),
             seq=seq,
         )
+        if self.live is not None and self.live.fast:
+            self.newest_ref()  # fix its revisions now, not when someone asks
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
@@ -276,6 +399,8 @@ class Session:
                                 if k in d
                             }
                         )
+                        if self.live is not None and self.live.fast and f is self.ring.newest():
+                            self.frame_ref(f)
             case "input.audio.end":
                 # Always consume this recording, including on cancellation or
                 # overlap. Otherwise the next utterance inherits old audio.
@@ -297,6 +422,8 @@ class Session:
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
                     raise ValueError("invalid held keys")
+                if not self.target_app and "frontmost_app" in d and d["frontmost_app"] != self.state.get("frontmost_app"):
+                    self.target_rev += 1  # input would reach another app now
                 self.state.update(d)
                 if "drive_consent" in d:
                     self.consent = d["drive_consent"] is True
@@ -305,13 +432,15 @@ class Session:
                         self.mode = "dry-run"
             case "computer.command.results":
                 for r in d["results"]:
+                    self.unsettled.pop(r["cmd_id"], None)
                     if r["cmd_id"] == getattr(self, "cmd_id", None):
                         self.resolve(r["cmd_id"], r)
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
-                await self.stop()
+                taken = d.get("scope") == "user-input"
+                await self.stop(why=c.InterruptKind.TAKEOVER if taken else c.InterruptKind.STOP)
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "live.start":
@@ -321,6 +450,8 @@ class Session:
                     pass  # already told the client; the session goes on without Live
             case "live.stop":
                 await self.live_stop()
+            case "live.settings":
+                await self.change_settings(d)
             case "live.sound":
                 if self.live and getattr(self.live.backend, "cues_enabled", False):
                     self.live.backend.sound_event(d)
@@ -332,6 +463,8 @@ class Session:
                 if not self.target_app or self.local:
                     raise ValueError("element tables need a client with a target app")
                 self.elements.receive(d)
+                if self.live is not None:
+                    self.live.saw_elements(self.elements.latest)
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
                 if not self.tasks.get(key):
@@ -502,15 +635,20 @@ class Session:
         resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider)
         agent = LiveAgent(self, backend, resolver, decider)
         try:
+            self.open_trace()
+            if hasattr(backend, "trace"):
+                backend.trace = self.trace
             await agent.start()
+            await agent.use_fast(self.live_request.allowed[c.FAST_COMMANDS])
         except Exception as exc:
-            await backend.close()
+            await agent.close()
             why = live_start_error(exc)
             await self.emit("live.state", on=False, provider=backend.name, error=why)
             raise LiveStartError(why) from exc
         self.live = agent
         self.audio.clear()
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
+        await self.report_settings()
         await self.label("Listening")
 
     async def live_stop(self, *, notify=True):
@@ -519,6 +657,7 @@ class Session:
             await agent.close()
             if notify:
                 await self.emit("live.state", on=False, provider=agent.backend.name)
+                await self.report_settings()
 
     async def ax_query(self):
         """Actionable elements of the session's target app (only that app when
@@ -549,8 +688,9 @@ class Session:
         await self.live_stop()
         await self.stop(False)
 
-    async def live_act(self, lines):
-        """Live tool `act`: the same path as MCP act (safety gate, modes)."""
+    async def live_act(self, lines, guard=None):
+        """Live tool `act`: the same path as MCP act (safety gate, modes).
+        `guard` (agent.Ticket) is asked once more right before input is sent."""
         if self.job and not self.job.done():
             return ["busy: a delegated task is running (task stop to cancel it)"]
         self.validate_mode(self.mode)
@@ -558,17 +698,18 @@ class Session:
             return ["denied: " + DryRunOnly.MESSAGE]
         await self.fresh()
         try:
-            return await self.brain().raw(lines)
+            brain = self.brain()
+            brain.executor.guard = guard
+            return await brain.raw(lines)
         finally:
             await self.label("Listening")
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, *, why=c.InterruptKind.STOP, heard=False):
+        """`heard`: the speech stream ended the work already and keeps what was said next."""
         self.stopping = True
         self.audio.clear()
         if self.live is not None:
-            self.live.cancel_tools()
-            if getattr(self.live.backend, "cues_enabled", False):
-                self.live.backend.stop_input()
+            await self.live.halt(why, heard=heard)
         self.fresh_after = self.clock.now()
         for job in (self.transcription, self.job):
             if job and not job.done() and job != asyncio.current_task():
@@ -584,11 +725,15 @@ class Session:
             await self.publish_tasks()
 
     async def close(self):
+        self.ws = None  # the socket is gone: nothing that ends now may write to it
         await self.stop(False)
         await self.live_stop(notify=False)
         if self.capture:
             self.capture.stop()
         self.tasks.close()
+        if self.tracer:
+            self.tracer = None
+            self.trace_file.close()
         if self.telemetry:
             self.telemetry.close()
 
