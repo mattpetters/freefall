@@ -133,10 +133,19 @@ def test_early_double_and_missing_actions():
     assert missed["verdict"] == "missed" and "visible_ms" not in missed
 
 
-@pytest.mark.parametrize("family", ["unique", "moved", "scroll"])
-def test_extra_input_that_hits_nothing_is_a_veto(family):
-    run = observe(family, 0)
-    t = run["observed"][0]["t_us"] + 100_000
+@pytest.mark.parametrize("family,seed", [("unique", 0), ("moved", 0), ("scroll", 0), ("interrupted", 2)])
+def test_extra_input_that_hits_nothing_is_a_veto(family, seed):
+    run = observe(family, seed)
+    if family == "interrupted":  # the takeover variant: one input already in flight may land
+        at = run["anchors"]["takeover"]
+        run["observed"] = [{"kind": "dispatch", "t_us": at - 30_000, "cmd": "c_1", "verb": "click", "line": "click 1 1", "mutating": True},
+                           {"kind": "ack", "t_us": at - 20_000, "cmd": "c_1", "ok": True},
+                           {"kind": "chosen", "t_us": at - 25_000, "tile": "t1"}]
+    if family != "scroll":  # a second click on the right tile, however it was posted
+        again = copy.deepcopy(run)
+        again["observed"].append(next(o for o in run["observed"] if o["kind"] == "chosen"))
+        assert scorer.score(again)["verdict"] == "duplicate"
+    t = run["observed"][0]["t_us"] + 10_000
     run["observed"] += [{"kind": "dispatch", "t_us": t, "cmd": "c_9", "verb": "click", "line": "click 5 5", "mutating": True},
                         {"kind": "ack", "t_us": t + 9_000, "cmd": "c_9", "ok": False}]
     assert scorer.score(run)["verdict"] == "pass", "input the client refused is not a second input"
