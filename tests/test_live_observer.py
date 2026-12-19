@@ -5,10 +5,12 @@ import io
 import json
 import itertools
 import math
+import runpy
 import threading
 import wave
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import httpx
 import pytest
@@ -477,3 +479,17 @@ def test_disconnect_and_absent_server():
 def test_only_loopback_http_is_accepted(url):
     with pytest.raises(ValueError):
         LoopbackTransport(url, "m")
+
+
+# -------------------------------------------------------------- trial script
+def test_trial_scores_show_which_kind_of_window_was_dropped():
+    score = runpy.run_path(str(Path(__file__).parents[1] / "scripts/live_observer/measure.py"))["score"]
+    shown = ["tone", "silence", "tone", "silence"]
+    got = [(0, c.Abstention(reason=c.Reason.LOW_CONFIDENCE))] * 2
+    for i in (0, 2):
+        end = (i + 1) * 1_000_000
+        got.append((end + 200_000, c.Evidence(header=head(c.Source.OBSERVER, i, end - 1_000_000, end), value="tone",
+                                              source_ids=("screen:1",), confidence=0.9, expires_us=end + 3_000_000)))
+    result = score(got, shown, lambda e: shown[e.header.span.end_us // 1_000_000 - 1])
+    assert result["by_class"] == {"silence": {"shown": 2, "answered": 0, "right": 0, "dropped": 2},
+                                  "tone": {"shown": 2, "answered": 2, "right": 2, "dropped": 0}}
