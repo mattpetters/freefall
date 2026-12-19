@@ -45,7 +45,11 @@ CASES = [*(Case(f"stop {i}", [t], "stop") for i, t in enumerate(STOPS)),
          Case("cut after a short close", ["Scroll down.", 400, GAP, "Click Harbor."], "request", ["Scroll down.", "Click Harbor."]),
          Case("pause inside a scroll", ["Scroll down", 450, "a lot."], "request", ["Scroll down."]),  # "a lot" is dropped
          Case("talk to somebody else", ["I told her we should leave at noon."], "nothing"),
-         Case("video voice", ["And now click the subscribe button below!"], "nothing")]
+         Case("video voice", ["And now click the subscribe button below!"], "nothing"),
+         Case("tutorial voice", ["So next, I'm going to click on File and then Export."], "nothing"),
+         Case("tutorial voice 2", ["Then you click Settings and choose Privacy."], "nothing"),
+         Case("ad voice", ["Click the link below to get fifty percent off."], "nothing"),
+         Case("talk about an action", ["She clicked the wrong one yesterday."], "nothing")]
 
 
 async def check(case: Case, synth, stt, directed, *, rate: int = c.MEDIA_RATE) -> dict:

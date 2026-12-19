@@ -37,11 +37,13 @@ MAX_EVENTS = 256  # unread events, over a minute of constant talk
 MAX_TEXT = 4000  # contract limit. Twenty seconds of speech is far shorter.
 
 _STOP = r"(?:stop|halt|abort|cancel|never ?mind)(?: (?:stop|it|that|this|now|right now|please|everything|scrolling|(?:the|this|that) task))*"
-_WHOLE_STOP = re.compile(rf"(?:(?:ok|okay|hey|oh|please|no|wait|actually) )*{_STOP}")
-_ACTUALLY_STOP = re.compile(rf".*\bactually {_STOP}")
+_HOLD = r"(?:wait|hold on|hang on)(?: (?:a|one) (?:second|sec|minute|moment))?"
+_WHOLE_STOP = re.compile(rf"(?:(?:ok|okay|hey|oh|please|no|wait|actually|free ?fall) )*(?:{_STOP}|{_HOLD})")
+_ENDS_IN_HOLD = re.compile(rf"(?:.* )?{_HOLD}")
+_ACTUALLY_STOP = re.compile(rf".*\b(?:actually|wait) {_STOP}")
 _ENDS_IN_STOP = re.compile(rf"(?:.* )?{_STOP}")
 # "Click no cancel" without punctuation: a retraction or a button name? "With no stop" is clear.
-_MAYBE_STOP = re.compile(rf".*\b(?:wait|(?<!with )(?<!is )(?<!has )(?<!have )(?<!want )(?<!there's )no) {_STOP}")
+_MAYBE_STOP = re.compile(rf".*\b(?<!with )(?<!is )(?<!has )(?<!have )(?<!want )(?<!there's )no {_STOP}")
 _BREAK = re.compile(r"((?:[,.!?;:…–—]|\s-+\s|--)+)")
 # Reversible commands that nothing needs to follow. "Open Google" or "search for" can
 # still grow, and closing or deleting deserves the long wait, so neither belongs here.
@@ -89,10 +91,25 @@ def retracts(text: str) -> bool:
 
 
 def _command_then_stop(words: str) -> bool:
-    """"Okay scroll down a lot stop": no break, so only a whole command may come before the stop.
-    A scroll with a place is left out: "... in the bus stop"."""
-    heads = (LEAD.sub("", words[:gap.start()]) for gap in re.finditer(rf" (?={_STOP}$)", words))
+    """"Okay scroll down a lot stop", "scroll down no stop": no break, so only a whole command may come
+    before the stop. A scroll with a place is left out: "... in the bus stop"."""
+    heads = (LEAD.sub("", words[:gap.start()]).removesuffix(" no") for gap in re.finditer(rf" (?={_STOP}$)", words))
     return any(_COMPLETE.fullmatch(h) or _SCROLL_BY.fullmatch(h) for h in heads)
+
+
+def _click_then_stop(text: str) -> bool:
+    """"Click Harbor Stop." may be a stop after a click, or a button with that name. The recognizer
+    drops the pause between them. While work runs it counts as a stop: a missed stop is worse than
+    a repeat, and the repeat is a request because the work has ended by then."""
+    words = _words(text)
+    r = request(words.removesuffix(" stop")) if words.endswith(" stop") else None
+    return r is not None and r[0] is IntentKind.SELECT and r[1] not in {"the", "a", "an", "no"}
+
+
+def _respaced(text: str, partial: str) -> str:
+    """The partial, if the final only ran its words together: "No clicksaddle" for "No click saddle"."""
+    a, b = _words(text), _words(partial)
+    return partial if a.replace(" ", "") == b.replace(" ", "") and b.count(" ") > a.count(" ") else text
 
 
 def unclear(text: str) -> bool:
@@ -360,7 +377,9 @@ class LocalSpeechStream:
         u.text, u.stable = text, stable
         self._sync(u)
         # "Stop" may be the start of "stop the music". Wait for a pause or a second decode.
-        settled = text if still or _words(stable) == _words(text) else ""
+        # "Wait" may open a correction, and a stop in mid-speech drops the rest, so it needs the pause.
+        agreed = _words(stable) == _words(text) and not _ENDS_IN_HOLD.fullmatch(_words(text))
+        settled = text if still or agreed else ""
         if self._stops(u, settled):
             self._spoken_stop(u, quiet=still)
             return
@@ -402,7 +421,7 @@ class LocalSpeechStream:
         t0 = perf_counter()
         async with self._order:  # one at a time, in the order they were said
             try:
-                text = u.fast_text or await self.decoder.final(pcm)
+                text = u.fast_text or _respaced(await self.decoder.final(pcm), u.text)
                 if len(text) > MAX_TEXT:
                     raise ValueError("implausible transcript")
             except Exception:
@@ -417,7 +436,7 @@ class LocalSpeechStream:
                 return
             u.words = u.held = True
             self._sync(u)
-            if self._stops(u, text):
+            if self._stops(u, text) or (self._working(u) and _click_then_stop(text)):
                 self._spoken_stop(u, quiet=True)
                 return
             if u.tail:

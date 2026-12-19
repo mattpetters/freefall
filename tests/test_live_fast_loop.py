@@ -874,6 +874,53 @@ def test_rejected_speech_ends_only_the_waiting_action(live, words, sent, by):
     live(risky(scenario))
 
 
+@pytest.mark.parametrize("words", ["Wait.", "Hold on.", "Free fall stop.", "Click Harbor Stop.", "Click Harbor No Wait Stop.",
+                                   "Scroll down no stop."])
+def test_a_stop_works_when_the_addressee_check_says_no(live, words):
+    async def scenario(app):
+        await delegate(app)
+        app.p = 0.01
+        await app.say(words, wait=False)
+        await app.until(app.s.job.done)
+        assert not app.commands()
+
+    live(scenario)
+
+
+def test_the_addressee_question_names_commands_and_playback(live):
+    """The fake cannot judge the wording. tests/live_acceptance_speech.py measures it."""
+    async def scenario(app):
+        asked, decide = [], app.decide
+
+        async def spy(questions, **kw):
+            asked.extend(q.instructions for q in questions if q.name == "addressed_to_agent")
+            return await decide(questions, **kw)
+        app.decide, app.p = spy, 0.69
+        await app.say("Click Save.")
+        assert asked and all(w in asked[0] for w in ("click", "question", "tutorial", "conversation", "video audience"))
+        assert not app.commands()  # under the limit, so a voice in a video clicks nothing
+        app.p = 0.7
+        await app.say("Click Save.")
+        assert len(app.commands()) == 1
+
+    live(scenario)
+
+
+@pytest.mark.parametrize("heard, judged", [("No click Save.", "No, click Save."), ("Actually open Mail.", "Actually, open Mail."),
+                                           ("No, click Save.",) * 2, ("No one came.",) * 2, ("No problem.",) * 2])
+def test_the_addressee_check_gets_the_pause_back_before_a_command(live, heard, judged):
+    async def scenario(app):
+        texts, decide = [], app.decide
+
+        async def spy(questions, text="", **kw):
+            texts.append(text)
+            return await decide(questions, text, **kw)
+        app.decide, app.p = spy, 0.1
+        assert not await app.backend._directed(heard) and texts == [judged]
+
+    live(scenario)
+
+
 def test_a_rejected_correction_with_nothing_waiting_does_nothing(live):
     async def scenario(app):
         await delegate(app)
