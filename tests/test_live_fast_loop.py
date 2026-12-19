@@ -827,21 +827,28 @@ def test_the_window_is_asked_for_again_right_before_the_send(live, mode, moment,
     "Actually, scroll down.", "Wait, the other button.", "No, I meant Delete.", "I said click Delete.", "No, that's wrong.",
     "Click Delete instead.", "Oh no, don’t do that.", "Never mind.", "No thanks.",
     "No, Export.", "Click Delete, not Save.", "Not the Save button.", "That's the wrong one.", "I don't want to save.",
-    "Wrong button.", "Delete, not Save.", "Export, not Save.", "No, I want Delete.", "No, leave it.", "Don't touch that."])
+    "Wrong button.", "Delete, not Save.", "Export, not Save.", "No, I want Delete.", "No, leave it.", "Don't touch that.",
+    "No, that's not right.", "Not that button.", "No, I wanted Export.", "No, please click the Export button instead.",
+    "That's not it.", "That is not the one.", "No, it's Export.", "I didn't say Save.", "The other one.", "Export instead.",
+    "No, you clicked the wrong one.", "Sorry, I meant Export.", "Actually, Export.", "Scratch that.", "I said Export.",
+    # Other speech with a cue word. It stops a waiting action too, and that costs one repeat.
+    "I don't want pizza.", "Don't doubt me.", "The weather is nice, actually.", "Stop signs are red.", "I never said a word.",
+    "No, it rained.", "Wait for me outside.", "No one came.", "Not the best day.", "I'm tired, not hungry.",
+    "Don't forget the milk.", "Nothing is wrong.", "No problem, click Delete instead."])
 def test_corrections_are_recognized(text):
     assert corrects(text)
 
 
 @pytest.mark.parametrize("text", [
-    "Nice weather.", "No way!", "No problem at all.", "I don't know.", "Don't worry about it.", "Don't doubt me.", "Not bad.", "", "Actually, go ahead.",
-    "The weather is nice, actually.", "Stop signs are red.", "I never said a word.", "No, it rained.", "Click Delete.",
-    "Wait for me outside.", "Nobody clicks Save.", "No idea.", "No, go ahead.", "No, that's fine.", "No one came.",
-    "Not the best day.", "I'm tired, not hungry.", "Don't forget the milk.", "Nothing is wrong.", "I want to go home."])
+    "Nice weather.", "No way!", "No problem at all.", "No problem.", "No worries.", "I don't know.", "Don't worry about it.",
+    "Not bad.", "", "Actually, go ahead.", "Click Delete.", "Nobody clicks Save.", "No idea.", "No, go ahead.",
+    "No, that's fine.", "I want to go home.", "I know another brother.", "We paint different things."])
 def test_other_speech_is_no_correction(text):
     assert not corrects(text)
 
 
-@pytest.mark.parametrize("words, sent", [("No, click Delete.", 0), ("No, Export.", 0), ("Nice weather.", 1)])
+@pytest.mark.parametrize("words, sent", [("No, click Delete.", 0), ("No, that's not right.", 0), ("Export instead.", 0),
+                                         ("Nice weather.", 1), ("No problem.", 1)])
 @pytest.mark.parametrize("by", ["grammar", "planner"])
 def test_rejected_speech_ends_only_the_waiting_action(live, words, sent, by):
     async def scenario(app):

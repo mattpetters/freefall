@@ -46,32 +46,22 @@ from the screen. Navigate using visible controls. Leave the results visible and 
 Opening the app alone does not complete a request to show specific results."""
 
 
-_LEAD = r"(?:(?:oh|hey|um|uh|hmm|ok|okay|please|sorry|and|but|free ?fall) )*"
-_BACK = (r"(?:no|nope|wait|hold on|hang on|actually|stop|halt|abort|cancel|never ?mind|forget (?:it|that)|dont|do not"
-         r"|not (?:that|this|it|now|yet))")
-_DO = (r"(?:click|tap|press|push|hit|select|choose|pick|mark|highlight|circle|point|scroll|open|close|launch|type|send"
-       r"|delete|save|submit|use|drag|switch|show|find|go(?! ahead))\b")
-# What follows "no" or "don't" when nobody is taking an action back.
-_IDIOM = (r"(?:way|problem|worries|idea|doubt|kidding|wonder|matter|longer|more|one|big deal|need|reason|fun|go ahead|continue"
-          r"|carry on|keep going|really|seriously|not|i|im|ive|it|its|he|hes|she|shes|they|theyre|we|were|you|youre|your|there"
-          r"|theres|that|thats|this|what|why|who|how|when)\b")
-_CORRECTION = re.compile(
-    rf"{_LEAD}(?:{_BACK}(?: {_BACK})*(?: (?:do|it|that|this|one|now|please|thanks|thank you|a (?:second|moment|minute)))*"
-    rf"|(?:{_BACK} )*(?:(?:dont|do not) (?!(?:worry|know|think|care|mind|doubt|be|forget|get|you|we|they|i|stop|wait)\b).*"
-    rf"|(?:never|not) (?:do\b|{_DO}).*|not the (?!(?:best|worst|same|first|last|point|case|end)\b)\S+(?: \S+){{0,2}}"
-    r"|(?:(?:thats|its|that is|it is|this is) )?(?:the )?wrong(?: \S+){0,2}"
-    r"|i (?:dont|do not|didnt|did not) (?:want|mean)\b.*)"
-    rf"|(?:{_BACK} )+(?:{_DO}.*|(?:the|that|this) .*\b(?:one|button|link|tab|window|field|menu)"
-    r"|i (?:said|meant|want|need)\b.*)"
-    rf"|(?:no|nope) (?!{_IDIOM})\S+(?: \S+){{0,2}}"
-    rf"|i (?:said|meant) {_DO}.*|{_DO}.* (?:instead|not .+))")
-_NOT_THAT = re.compile(rf"(?!{_IDIOM})\S+(?: \S+){{0,2}} ?, not \S+(?: \S+){{0,2}}", re.I)  # "Export, not Save"
+_CUE = re.compile(
+    r"\b(?:no|nope|nah|not|cannot|(?:do|does|did|is|are|was|were|wo|ca|could|should|would|has|have|had|must|need|ai)nt"
+    r"|never|nevermind|wrong|wait|hold on|hang on|stop|halt|abort|cancel|instead|other|rather|meant|i (?:said|mean|wanted)"
+    r"|actually|sorry|oops|scratch|undo|leave (?:it|that)|forget (?:it|that))\b")
+# Whole sentences that have a cue word and take nothing back.
+_IDIOM = re.compile(
+    r"(?:(?:oh|ok|okay|well) )?(?:no (?:way|problem|worries|idea|doubt|kidding|big deal)(?: at all)?|not bad(?: at all)?"
+    r"|i dont know|dont worry(?: about (?:it|that))?"
+    r"|(?:no|actually) (?:(?:thats|its|that is|it is) (?:fine|ok|okay|good)|go ahead|keep going|carry on))")
 
 
 def corrects(text: str) -> bool:
-    """Does it sound like taking back an action: "No, click Delete", "Don't click Save", "not that one"?
-    Only asked about speech that was rejected, to end work. It never starts any. So it leans towards yes."""
-    return bool(_CORRECTION.fullmatch(normalize(text)) or _NOT_THAT.fullmatch(text.strip().replace("'", "")))
+    """May it take an action back: "No, click Delete", "Export instead", "not that one"? One cue word is enough.
+    Only asked about rejected speech, to end work and never to start any. So a wrong yes costs one repeat."""
+    said = normalize(text)
+    return bool(_CUE.search(said)) and not _IDIOM.fullmatch(said)
 
 
 class LocalLiveBackend:
