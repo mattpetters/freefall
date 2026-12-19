@@ -287,6 +287,57 @@ import Testing
         #expect(!s.busy && s.queue.isEmpty && s.inFlight == nil)
     }
 
+    @Test func fenceRefusesOldTicketsOldGenerationsAndPauses() {
+        let f = DispatchFence()
+        let t = f.ticket
+        #expect(f.refusal(ticket: t, generation: nil) == nil)  // not a Live command
+        #expect(f.refusal(ticket: t, generation: 3) == "superseded")  // the brain named no generation yet
+        f.update(LiveDispatch(generation: 3, paused: false))
+        #expect(f.refusal(ticket: t, generation: 3) == nil)
+        #expect(f.refusal(ticket: t, generation: 2) == "superseded")
+        f.update(LiveDispatch(generation: 3, paused: true))
+        #expect(f.refusal(ticket: t, generation: 3) == "paused")
+        #expect(f.refusal(ticket: t, generation: nil) == nil)
+        f.invalidate()
+        #expect(f.refusal(ticket: t, generation: nil) == "superseded")
+        f.update(LiveDispatch(generation: nil, paused: false))
+        #expect(f.refusal(ticket: f.ticket, generation: 3) == "superseded")
+    }
+
+    /// The generation moves on after the command was queued behind a busy input queue.
+    @MainActor @Test func liveCommandIsCheckedOnTheInputQueue() async throws {
+        let s = ClientSession(config: SessionConfig())
+        var errors = [String?]()
+        s.events.commandDone = { _, out in errors.append(out.error) }
+        s.fence.update(LiveDispatch(generation: 3, paused: false))
+        s.work.async { Thread.sleep(forTimeInterval: 0.1) }
+        s.queue = [WireCommand(cmdID: "old", line: "press a", mode: "dry-run", liveGeneration: 3)]
+        s.pump()
+        s.fence.update(LiveDispatch(generation: 4, paused: false))
+        try await Task.sleep(nanoseconds: 200_000_000)
+        s.queue = [WireCommand(cmdID: "new", line: "press a", mode: "dry-run", liveGeneration: 4)]
+        s.pump()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(errors == ["superseded", nil])
+    }
+
+    /// One nack for everybody. A Live brain also gets a result for each command that was cut off.
+    @MainActor @Test(arguments: [(nil, 1), (3, 3)] as [(Int?, Int)])
+    func interruptedLiveCommandsStillReport(generation: Int?, sent: Int) async throws {
+        let s = ClientSession(config: SessionConfig())
+        s.fence.update(LiveDispatch(generation: 3, paused: false))
+        s.work.async { Thread.sleep(forTimeInterval: 0.1) }
+        s.queue = ["running", "waiting"].map {
+            WireCommand(cmdID: $0, line: "press a", mode: "dry-run", liveGeneration: generation)
+        }
+        s.pump()
+        let before = s.connection.sentEvents
+        s.userStop()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(s.connection.sentEvents - before == sent)
+        #expect(!s.busy && s.queue.isEmpty && s.inFlight == nil)
+    }
+
     @Test func dryRunPlansButPostsNothing() {
         let rec = RecordingPoster()
         let ex = Executor(mode: .dryRun, poster: rec)

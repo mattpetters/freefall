@@ -62,7 +62,9 @@ public final class ClientSession {
     var frames: [UInt32: Mapping] = [:]
     var latest: Mapping?
     private let simulation = Executor(mode: .dryRun)
-    private var generation = UUID()
+    let fence = DispatchFence()
+    /// The command in flight that is already on the input queue: only its result says what happened.
+    private var started: String?
 
     func backend(for command: WireCommand) -> Executor? {
         guard !stopped else { return nil }
@@ -605,6 +607,10 @@ public final class ClientSession {
                     }
                 }
             }
+        case EventType.liveDispatch:
+            if let d = try? env.payload(LiveDispatch.self) { fence.update(d) }
+        case LiveSettingsRequest.event:
+            break  // the app reads the report itself (AppState)
         case "live.watchSound":
             if let data = try? env.payload([String: String].self) { watchSound(data["token"]) }
         case "live.openApp":
@@ -617,7 +623,7 @@ public final class ClientSession {
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
-                if !l.on { watchSound(nil); restoreLiveFocus(); voice.flush() }
+                if !l.on { fence.update(nil); watchSound(nil); restoreLiveFocus(); voice.flush() }
                 overlay?.model.set(state: l.on ? .listening : .idle)
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
@@ -680,7 +686,7 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "mode_unavailable", via: "none"))
             return
         }
-        let ticket = generation
+        let ticket = fence.ticket
         let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
         let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
         guard let p = parsed, let command = p.command else {
@@ -700,7 +706,7 @@ public final class ClientSession {
         // Never block the serial input queue (and therefore Stop) on a wait.
         if case .wait(let ms) = command {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
-                guard let self, self.generation == ticket else { return }
+                guard let self, self.fence.ticket == ticket else { return }
                 self.finish(cmd, ExecOutcome(ok: true, via: "noop", postedAt: self.clock.now()))
             }
             return
@@ -712,20 +718,23 @@ public final class ClientSession {
             target = CGPoint(x: g.x, y: g.y)
         }
         let run = { [weak self] in
-            guard let self, self.generation == ticket else { return }
+            guard let self, self.fence.ticket == ticket else { return }
             let guardInput = self.live != nil && backend.mode != .dryRun
             let pinned = self.expectedApp
+            self.started = cmd.cmd_id
             self.work.async {
                 let out: ExecOutcome
-                if guardInput && ((pinned != nil && Apps.frontmost != pinned) ||
+                if let why = self.fence.refusal(ticket: ticket, generation: cmd.live_generation) {
+                    out = ExecOutcome(ok: false, error: why, via: "none")
+                } else if guardInput && ((pinned != nil && Apps.frontmost != pinned) ||
                     !self.inputFocus.permits(command, executor: backend)) {
                     out = ExecOutcome(ok: false, error: "focus_changed", via: "none")
+                } else if let why = self.fence.refusal(ticket: ticket, generation: cmd.live_generation) {
+                    out = ExecOutcome(ok: false, error: why, via: "none")  // reading the focused field took time
                 } else {
                     out = backend.execute(command, mapping: mapping)
                 }
-                DispatchQueue.main.async {
-                    if self.generation == ticket { self.finish(cmd, out) }
-                }
+                DispatchQueue.main.async { self.settle(cmd, out, ticket: ticket) }
             }
         }
         if let o = overlay, let t = target, config.flyBeforeActing {
@@ -747,12 +756,16 @@ public final class ClientSession {
         }
         let mapping = latest
         let run = { [weak self] in
-            guard let self, self.generation == ticket else { return }
+            guard let self, self.fence.ticket == ticket else { return }
+            self.started = cmd.cmd_id
             self.work.async {
-                let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping)
-                DispatchQueue.main.async {
-                    if self.generation == ticket { self.finish(cmd, out) }
+                let out: ExecOutcome
+                if let why = self.fence.refusal(ticket: ticket, generation: cmd.live_generation) {
+                    out = ExecOutcome(ok: false, error: why, via: "none")
+                } else {
+                    out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping)
                 }
+                DispatchQueue.main.async { self.settle(cmd, out, ticket: ticket) }
             }
         }
         if let o = overlay, let c = entry.snapshot.center, config.flyBeforeActing {
@@ -771,8 +784,19 @@ public final class ClientSession {
         return CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error, observed: obs)
     }
 
+    /// A command came back from the input queue. If it was interrupted meanwhile, a Live brain
+    /// still learns whether it ran, so that it neither repeats nor forgets it.
+    func settle(_ cmd: WireCommand, _ out: ExecOutcome, ticket: UUID) {
+        if fence.ticket == ticket {
+            finish(cmd, out)
+        } else if cmd.live_generation != nil {
+            send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
+        }
+    }
+
     func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
+        started = nil
         inFlight = nil
         busy = !queue.isEmpty
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
@@ -813,15 +837,25 @@ public final class ClientSession {
 
     /// Cancel pending work, release held input, tell the brain.
     func halt(nack scope: NackScope?) {
-        let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
+        let cut = ([inFlight] + queue.map { Optional($0) }).compactMap { $0 }
+        let ids = cut.map(\.cmd_id)
+        // These never reached the input queue. The one that did reports for itself (settle).
+        let unsent = cut.filter { $0.live_generation != nil && $0.cmd_id != started }
+        started = nil
         queue.removeAll()
         if scope == .escape { voice.flush() }
         inFlight = nil
         busy = false
-        generation = UUID()
+        fence.invalidate()  // before the wait below, so a queued action is refused and not waited for
         let released = work.sync {
             simulation.releaseAll()
             return executor.releaseAll()
+        }
+        defer {
+            if !unsent.isEmpty {
+                let dead = ExecOutcome(ok: false, error: "superseded", via: "none")
+                send(EventType.commandResults, CommandResults(results: unsent.map { commandResult($0, dead) }))
+            }
         }
         guard let scope else { return }
         if !ids.isEmpty || scope == .escape || !released.isEmpty {
