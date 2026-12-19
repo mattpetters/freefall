@@ -218,7 +218,8 @@ class Timeline:
         saw the change: the app sends a change that it notices within `every_us` (4 frames a second),
         so the old picture was there until then. It misses some changes (equal brightness, or small),
         and those arrive up to a second late, with a heartbeat or with another change. If `_noticed`
-        finds such a part, and while there is no next sighting, nobody knows. `source_ids` names every frame that showed the picture.
+        finds such a part, and while there is no next sighting, this abstains. `_noticed` does not find
+        all of them. `source_ids` names every frame that showed the picture.
         """
         # ponytail: 4 frames a second is the app's setting, not a promise. If the app can be slower,
         # it must report its rate, or a change that came late is dated too late here.
@@ -374,10 +375,12 @@ class Timeline:
     def _noticed(a: _Entry, b: _Entry) -> bool:
         """Could the app see what differs between these two frames, so that `b` came right after it?
 
-        False if it reported no change, if something differs outside its box, or if any part inside
-        differs too little in the app's brightness. Not certain when True: the box surrounds all that
-        the app noticed, so a small bright detail between its sample points, or a faint change right
-        at the edge of a noticed one, may have come earlier."""
+        False if it reported no change, if something differs outside its box, or if this finds a part
+        inside that differs too little in the app's brightness. Not certain when True: the box surrounds
+        all that the app noticed, so these may have come earlier: a small bright detail between its
+        sample points, a faint change right at the edge of a noticed one, a small shape (about 12 to
+        16 pixels) that changed colour at equal brightness, because JPEG colour bleed can make it look
+        noticed (about 11 of 656 random cases in a review test), and a very slow fade."""
         box = b.noticed
         if box is None or a.print.size != b.print.size:
             return False
