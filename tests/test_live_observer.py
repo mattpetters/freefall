@@ -3,6 +3,7 @@ import asyncio
 import base64
 import io
 import json
+import itertools
 import math
 import threading
 import wave
@@ -76,10 +77,37 @@ def test_needs_both_settings_and_an_explicit_audio_source():
         make([], audio=c.Source.SPEECH)
 
 
-@pytest.mark.parametrize("choices", [[], ["unknown"], ["a" * 61], ["two\nlines"], [""], list("abcdefghijklmnopq")])
+@pytest.mark.parametrize("choices", [[], ["unknown"], ["Unknown."], ["yes", "Yes."], ["..."], ["a" * 61],
+                                     ["two\nlines"], [""], list("abcdefghijklmnopq")])
 def test_answers_are_a_short_closed_list(choices):
     with pytest.raises(ValueError):
         Observer(ReplayTransport([]), FakeClock(), "s_1", "?", choices)
+
+
+def test_answers_may_end_in_a_period():
+    async def go():
+        obs = Observer(ReplayTransport([Reply("a.m.", 0.9), Reply("P.M", 0.9)]), FakeClock(), "s_1", "?",
+                       ["a.m.", "p.m."], memory_short=lambda: False)
+        for i in range(2):
+            obs.offer_frame(frame(i, i * 1_000_000), JPEG)
+            await settle(obs)
+        assert [x.value for x in drain(obs)] == ["a.m.", "p.m."]
+
+    asyncio.run(go())
+
+
+def test_observers_in_one_session_can_share_a_counter():
+    async def go():
+        numbers = itertools.count(1)
+        got = []
+        for _ in range(2):
+            obs, _ = make([RED], numbers=numbers)
+            obs.offer_frame(frame(1, 0), JPEG)
+            await settle(obs)
+            got += drain(obs)
+        assert [x.header.id for x in got] == ["observer:1", "observer:2"]
+
+    asyncio.run(go())
 
 
 def test_window_keeps_sources_timing_and_expires():
@@ -143,13 +171,61 @@ def test_lost_audio_is_reported_and_never_joined():
         await settle(obs)
         loss = drain(obs)[0]
         assert isinstance(loss, c.Loss) and loss.reason is c.LossReason.SEQUENCE_GAP
-        assert loss.source is c.Source.OBSERVER and (loss.span.start_us, loss.span.end_us) == (0, 500_000)
+        assert loss.source is c.Source.OBSERVER and (loss.span.start_us, loss.span.end_us) == (0, 700_000)
         assert all(w.pcm[0] >= 7 for w in replay.windows)
         assert not obs.offer_audio(*chunk(3, 300_000, 4800))  # late duplicate
         speak(obs, 2, start_seq=17, at=1_700_000)  # right number, but the sample count restarted
         obs.offer_audio(*chunk(19, 5_000_000, 3200))  # clock jump
         reasons = [x.reason for x in drain(obs) if isinstance(x, c.Loss)]
-        assert reasons == [c.LossReason.DISCONTINUITY]
+        assert reasons == [c.LossReason.DISCONTINUITY] * 2
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("seq, at, first, reason", [
+    (11, 1_100_000, 17_600, c.LossReason.SEQUENCE_GAP),  # one chunk missing
+    (11, 4_000_000, 17_600, c.LossReason.SEQUENCE_GAP),
+    (10, 1_000_000, 0, c.LossReason.DISCONTINUITY),  # the sample count restarted
+    (10, 4_000_000, 16_000, c.LossReason.DISCONTINUITY),  # clock jump
+])
+def test_audio_lost_between_two_windows_is_reported(seq, at, first, reason):
+    async def go():
+        obs, _ = make([RED, RED], audio=c.Source.MIC)
+        obs.offer_frame(frame(1, 0), JPEG)
+        speak(obs, 10)
+        await settle(obs)
+        obs.offer_frame(frame(2, at), JPEG)
+        speak(obs, 10, start_seq=seq, at=at, first=first)
+        await settle(obs)
+        one, loss, two = drain(obs)
+        assert loss == c.Loss(session="s_1", source=c.Source.OBSERVER, span=c.Span(start_us=1_000_000, end_us=at),
+                              count=1, reason=reason)
+        assert isinstance(one, c.Evidence) and two.header.span.start_us == at
+
+    asyncio.run(go())
+
+
+def test_audio_skipped_by_a_pause_is_not_a_loss():
+    async def go():
+        obs, _ = make([], audio=c.Source.MIC)
+        speak(obs, 5)
+        obs.pause()
+        obs.resume()
+        speak(obs, 5, start_seq=9, at=900_000, first=14_400)
+        assert drain(obs) == []
+
+    asyncio.run(go())
+
+
+def test_early_frames_keep_the_pace():
+    async def go():
+        obs, _ = make([])
+        assert all(obs.offer_frame(frame(i, i * 998_000), JPEG) for i in range(20))
+        obs, _ = make([])
+        off = [0, -2_000, 3_000, -9_000, 5_000]  # four frames a second, not exactly on time
+        taken = [i for i in range(40) if obs.offer_frame(frame(i, 1_000_000 + i * 250_000 + off[i % 5]), JPEG)]
+        assert taken == list(range(0, 40, 4))
+        await obs.close()
 
     asyncio.run(go())
 

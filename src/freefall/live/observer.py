@@ -14,6 +14,7 @@ import asyncio
 import base64
 import ctypes
 import io
+import itertools
 import json
 import math
 import re
@@ -21,7 +22,7 @@ import sys
 import wave
 from collections import deque
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Callable, Iterable, Protocol
+from typing import AsyncIterator, Callable, Iterable, Iterator, Protocol
 
 import httpx
 
@@ -44,12 +45,12 @@ from .contracts import (
     effective_settings,
 )
 
-WINDOW_US = 1_000_000
 AUDIO_RATE = 16_000
 # The app resends an unchanged screen about once a second, so a window may
 # hold no frame of its own. One this much older than the window still counts.
 FRAME_LEAD_US = 500_000
 CLOCK_JUMP_US = 200_000
+PACE_US = 900_000  # a frame due after one second may come a little early
 MAX_JPEG = 4_000_000
 MAX_REPLY = 256_000
 UNKNOWN = "unknown"
@@ -194,6 +195,11 @@ class _Audio:
         self.basis = _worst(self.basis, ref.header.basis)
 
 
+def _plain(answer: str) -> str:
+    """The form in which the choices and the model's reply are compared."""
+    return SPECIAL.sub("", answer).strip().rstrip(".").casefold()
+
+
 def _worst(*bases: Basis) -> Basis:
     return max(bases, key=_BASES.index)
 
@@ -203,16 +209,19 @@ class Observer:
 
     Call it from the event loop. `audio` is the one source it may hear; chunks
     from any other source are refused. A window without a usable frame is not
-    sent, because the model would guess.
+    sent, because the model would guess. Observers that share a session must
+    share `numbers`, so that each `Evidence` has its own ID.
     """
 
     def __init__(self, transport: Transport, clock: Clock, session: str, question: str, choices: Iterable[str], *,
                  audio: Source | None = None, timeout_s: float = 2.5, ttl_us: int = 3_000_000,
-                 min_confidence: float = 0.6, memory_short: Callable[[], bool] = memory_is_short) -> None:
-        self.choices = {c.casefold(): c for c in choices}
-        if not 1 <= len(self.choices) <= 16 or UNKNOWN in self.choices or not all(
-                c.strip() == c and 0 < len(c) <= 60 and c.isprintable() for c in self.choices.values()):
-            raise ValueError("give 1 to 16 short answers; 'unknown' is added for you")
+                 min_confidence: float = 0.6, memory_short: Callable[[], bool] = memory_is_short,
+                 numbers: Iterator[int] | None = None) -> None:
+        choices = list(choices)
+        self.choices = {_plain(c): c for c in choices}
+        if not 1 <= len(choices) <= 16 or len(self.choices) != len(choices) or not self.choices.keys().isdisjoint(
+                ("", UNKNOWN)) or not all(c.strip() == c and len(c) <= 60 and c.isprintable() for c in choices):
+            raise ValueError("give 1 to 16 different short answers; 'unknown' is added for you")
         if audio not in (None, Source.MIC, Source.PLAYBACK):
             raise ValueError("audio must be the microphone, app playback or None")
         self.transport, self.clock, self.session, self.audio = transport, clock, session, audio
@@ -227,10 +236,10 @@ class Observer:
         self.question = question
         self.paused = False
         self.closed = False
-        self._seq = 0
+        self._numbers = itertools.count(1) if numbers is None else numbers
         self._frames: deque[tuple[FrameRef, bytes]] = deque(maxlen=8)
         self._frame_seq = self._audio_seq = -1
-        self._next_sample = 0
+        self._next: tuple[int, int, int] | None = None  # sample, rate and time the next chunk should have
         self._partial: _Audio | None = None
         self._last_frame_us: int | None = None
         self._pending: Window | None = None
@@ -249,7 +258,7 @@ class Observer:
             return True
         # Without audio the frames themselves set the one-second pace.
         at = ref.header.span.start_us
-        if self._last_frame_us is not None and 0 <= at - self._last_frame_us < WINDOW_US:
+        if self._last_frame_us is not None and 0 <= at - self._last_frame_us < PACE_US:
             return False
         self._last_frame_us = at
         h = ref.header
@@ -261,15 +270,14 @@ class Observer:
         if (self.paused or self.closed or h.session != self.session or h.source is not self.audio
                 or h.seq <= self._audio_seq or len(pcm) != ref.samples * 2 or ref.samples > ref.rate * 5):
             return False
-        part = self._partial
-        if part is not None:
+        if self._next is not None:
+            sample, rate, due_us = self._next
             if h.seq != self._audio_seq + 1:
-                self._drop_partial(LossReason.SEQUENCE_GAP)
-            elif (ref.first_sample != self._next_sample or ref.rate != part.rate
-                    or abs(h.span.start_us - part.end_us) > CLOCK_JUMP_US):
-                self._drop_partial(LossReason.DISCONTINUITY)
+                self._lose_audio(due_us, h.span.start_us, LossReason.SEQUENCE_GAP)
+            elif (ref.first_sample != sample or ref.rate != rate
+                    or abs(h.span.start_us - due_us) > CLOCK_JUMP_US):
+                self._lose_audio(due_us, h.span.start_us, LossReason.DISCONTINUITY)
         self._audio_seq = h.seq
-        self._next_sample = ref.first_sample + ref.samples
         used = 0
         while used < ref.samples:
             if self._partial is None:
@@ -281,12 +289,13 @@ class Observer:
             if len(part.pcm) // 2 == ref.rate:
                 self._partial = None
                 self._close_window(part)
+        self._next = ref.first_sample + ref.samples, ref.rate, part.end_us
         return True
 
-    def _drop_partial(self, reason: LossReason) -> None:
+    def _lose_audio(self, due_us: int, start_us: int, reason: LossReason) -> None:
+        """Report the missing time, and the partial second dropped with it."""
         part, self._partial = self._partial, None
-        if part is not None:
-            self._lose(Span(start_us=part.start_us, end_us=part.end_us), reason)
+        self._lose(Span(start_us=part.start_us if part else due_us, end_us=max(due_us, start_us)), reason)
 
     def _close_window(self, part: _Audio) -> None:
         start, end = part.start_us, part.end_us
@@ -339,16 +348,15 @@ class Observer:
         now = self.clock.now_us()
         if now >= expires_us:
             return no(Reason.EXPIRED)
-        answer = SPECIAL.sub("", reply.text).strip().rstrip(".").casefold()
+        answer = _plain(reply.text)
         if answer == UNKNOWN:
             return no(Reason.LOW_CONFIDENCE)
         if answer not in self.choices:
             return no(Reason.ERROR)
         if not reply.confidence >= self.min_confidence:
             return no(Reason.LOW_CONFIDENCE)
-        self._seq += 1
         return Evidence(
-            header=Header(session=self.session, source=Source.OBSERVER, seq=self._seq, span=window.span,
+            header=Header(session=self.session, source=Source.OBSERVER, seq=next(self._numbers), span=window.span,
                           uncertainty_us=window.uncertainty_us, basis=window.basis, received_us=now),
             source_ids=window.source_ids, confidence=reply.confidence, expires_us=expires_us,
             value=self.choices[answer])
@@ -382,7 +390,7 @@ class Observer:
             self._worker.cancel()
             self._worker = None
         self._frames.clear()
-        self._partial = self._pending = self._last_frame_us = None
+        self._partial = self._next = self._pending = self._last_frame_us = None
         while not self._out.empty():
             self._out.get_nowait()
 

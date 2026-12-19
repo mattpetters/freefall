@@ -98,14 +98,19 @@ async def trial(args, question, choices, seconds, frame_at, *, fps=1, sound_at=N
     return got
 
 
-def score(got, seconds, truth):
-    """truth(observation) is the right answer for what the observer was shown."""
+def score(got, shown, truth):
+    """`shown` has the right answer for each window, and truth(observation) for one answer."""
     evidence = [(at, e) for at, e in got if isinstance(e, c.Evidence)]
     right = sum(e.value == truth(e) for _, e in evidence)
     latency = [(at - e.header.span.end_us) / 1000 for at, e in evidence]
     other = collections.Counter(f"{type(e).__name__}:{e.reason}" for _, e in got if not isinstance(e, c.Evidence))
-    return {"windows": seconds, "answered": len(evidence), "right": right, "wrong": len(evidence) - right,
-            "not_answered": dict(other), "first_observation_ms": p(latency[:1], 0),
+    by_class = {}
+    for label, count in sorted(collections.Counter(shown).items()):
+        answers = [e.value for _, e in evidence if truth(e) == label]
+        by_class[label] = {"shown": count, "answered": len(answers), "right": answers.count(label),
+                           "dropped": count - len(answers)}
+    return {"windows": len(shown), "answered": len(evidence), "right": right, "wrong": len(evidence) - right,
+            "by_class": by_class, "not_answered": dict(other), "first_observation_ms": p(latency[:1], 0),
             "latency_p50_ms": p(latency, 0.5), "latency_p95_ms": p(latency, 0.95),
             "confidence_min": round(min((e.confidence for _, e in evidence), default=0), 3)}
 
@@ -158,22 +163,24 @@ async def main(args):
     # Counts from when this script started: start it together with the server.
     result["wait_until_ready_s"] = round(time.monotonic() - started, 1)
 
-    result["first_request"] = score(await trial(args, PANEL, list(COLORS), 1, lambda us: "red"), 1, lambda e: "red")
+    result["first_request"] = score(await trial(args, PANEL, list(COLORS), 1, lambda us: "red"), ["red"],
+                                    lambda e: "red")
 
     colors = [rng.choice(list(COLORS)) for _ in range(n)]
-    result["color"] = score(await trial(args, PANEL, list(COLORS), n, lambda us: colors[us // 1_000_000]), n,
+    result["color"] = score(await trial(args, PANEL, list(COLORS), n, lambda us: colors[us // 1_000_000]), colors,
                             lambda e: colors[frame_us(e) // 1_000_000])
 
-    sounds = [rng.random() < 0.5 for _ in range(n)]
+    sounds = ["tone" if rng.random() < 0.5 else "silence" for _ in range(n)]
     result["sound"] = score(
         await trial(args, "Does the audio contain a tone, or is it silence?", ["tone", "silence"], n,
-                    lambda us: "blue", sound_at=lambda us: sounds[us // 1_000_000]), n,
-        lambda e: "tone" if sounds[e.header.span.end_us // 1_000_000 - 1] else "silence")
+                    lambda us: "blue", sound_at=lambda us: sounds[us // 1_000_000] == "tone"), sounds,
+        lambda e: sounds[e.header.span.end_us // 1_000_000 - 1])
 
     flashes = [s * 1_000_000 + rng.randrange(800_000) for s in range(n)]
     red = lambda us: any(f <= us < f + 200_000 for f in flashes)  # noqa: E731
+    seen = ["red" if red(s * 1_000_000 + 125_000) else "blue" for s in range(n)]  # the frame taken each second
     got = await trial(args, PANEL, list(COLORS), n, lambda us: "red" if red(us) else "blue", fps=4)
-    result["flash_200ms"] = score(got, n, lambda e: "red" if red(frame_us(e, 4)) else "blue")
+    result["flash_200ms"] = score(got, seen, lambda e: "red" if red(frame_us(e, 4)) else "blue")
     result["flash_200ms"]["flashes_seen"] = sum(isinstance(e, c.Evidence) and e.value == "red" for _, e in got)
 
     if args.pid:
