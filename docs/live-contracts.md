@@ -2,8 +2,9 @@
 
 The experimental Live paths (fast commands, screen history, app audio, the
 audiovisual observer) share the types in `src/freefall/live/contracts.py` and
-the redacted trace in `src/freefall/live/trace.py`. Nothing in the runtime uses
-them yet, so adding them changes no behavior.
+the redacted trace in `src/freefall/live/trace.py`. Fast commands run in local
+Live (see [Fast commands at run time](#fast-commands-at-run-time)). The other three
+are not connected yet. All four are off by default.
 
 ## Example
 
@@ -145,9 +146,9 @@ The four settings are `live_fast_commands`, `live_timeline`, `live_playback` and
 that playback and the observer need the timeline. Only a literal `True` enables
 a setting.
 
-The media extension was proposed to tasks F, H and I. **Task F (BP-6) has
-confirmed it**: both capabilities, kind 4 for app audio, and the unchanged
-13-byte media header. **Tasks H and I have not answered yet.** The app lists these capabilities in `session.create`:
+Tasks F, H and I have confirmed the media extension: both capabilities, kind 4 for
+app audio, and the unchanged 13-byte media header. Nothing advertises either
+capability yet. The app will list them in `session.create`:
 
 | Capability | Promise |
 |---|---|
@@ -167,6 +168,70 @@ Task F added two clarifications about kind 4:
 2. When capture loses audio, the app skips one kind 4 sequence number. The aligner
    then reports a `Loss` and re-anchors, even for a gap under its 200 ms threshold.
 
+### `live.settings.v1`
+
+With this capability the brain sends `live.settings` with the revision and the real
+state of every setting: after `session.create`, after each request, and when Live
+starts or stops. The app sends `live.settings` with a higher `rev` to change them.
+Older revisions and malformed requests change nothing, and are answered with the
+current state. `Config.live_request` gives the settings of an app that sends none.
+
+| State of `live_fast_commands` | Meaning |
+|---|---|
+| `off` | Not requested. Its tasks have ended and its memory is cleared. |
+| `ready` | Requested. It starts with Live. |
+| `on` | Running. |
+| `unavailable: missing` | Local Live has no check that speech is meant for Freefall. |
+| `unavailable: unsupported` | A cloud Live provider runs. It hears and plans by itself. |
+
+### `live.dispatchFence.v1`
+
+The brain's last check happens before the command crosses the socket. With this
+capability the app checks again, on its input queue, right before it posts input.
+
+1. The brain sends `live.dispatch {"generation": 4, "paused": false}` whenever either
+   value changes, and always before the first command of a generation.
+   `"generation": null` ends the rule.
+2. A command of a Live request carries `live_generation`. The app refuses it with
+   `superseded` if the generation is another one, and with `paused` while the user
+   may be interrupting. Nothing is posted in either case.
+3. Stop and takeover on the Mac invalidate queued input at once, without the brain.
+4. After the nack, the app still sends one result for every cut-off command that has a
+   `live_generation`: the real result if it ran, else `superseded`. The brain waits up to
+   one second for it before the next action. If none comes, the brain says that it
+   cannot tell, and does not repeat the action.
+
+Commands without `live_generation` (planner tasks, MCP, older brains) behave as before.
+An app without the capability gets no `live.dispatch`, ignores the extra field, and
+relies on the brain's check alone.
+
+## Fast commands at run time
+
+```text
+microphone -> LocalSpeechStream -> FastCommandParser -> LocalTargetResolver -> Ticket -> app
+                                        |                      |
+                                        +---- planner <--------+  (complex request, or no match)
+```
+
+- `LiveAgent.use_fast(on)` switches it. Off returns only after its work has ended.
+- `Session.live_act(lines, guard=Ticket(...))` is the only way to send input for a request.
+  The safety gate and the confirmation come first. Then `LiveAgent.clear_to_send` waits
+  for silence, finds the target again, calls `live.bindFrame` in Drive, and runs
+  `check_dispatch` with no wait before the send.
+- A mark only draws. A select is one click. A scroll goes to its target, or to the
+  middle of the front window. Each runs at most once. A refused attempt is tried again
+  up to three times, because it sent nothing.
+- If several elements match, Freefall asks. If none does, the planner gets the request.
+  Once a target was found and then lost, Freefall says so and does nothing.
+- A tool call from a planner reply that comes after a stop, takeover or correction is refused.
+- Targets come from accessibility only. No text recognition (OCR) is connected.
+- Until checkpoint I2, frames and sound carry their arrival time (`basis=receipt`) with an
+  assumed uncertainty of 200 ms.
+
+To turn it on, set `live_fast_commands = true` in the Freefall config or use the app's
+setting. It needs a `local:` Live provider and a decider that checks speech. To roll
+back, set it to `false`: a running session changes at once, and Live goes on without it.
+
 ## Trace
 
 One JSON record per line: `speech_start`, `speech_end`, `partial`, `intent`,
@@ -180,8 +245,10 @@ abstention and lost items for `drop`. Invalid fields raise `ContractError`. A di
 error stops the trace, prints one line and leaves the session running.
 `read_trace` rejects damaged, missing, reordered or mixed-session records.
 
-There is no trace setting yet. Task I decides when to create a `TraceWriter`.
-To turn it off, do not create one.
+Set `log_sessions` to write one file per session with Live:
+`<runs_dir>/live-trace/<session>.jsonl`. It is off by default. The old speech path writes
+`speech_start`, `speech_end`, `planner`, `dispatch`, `ack` and `verify`, so the two can
+be compared. Nothing writes `lookup` or `mark_visible` yet.
 
 ## Fixtures
 
