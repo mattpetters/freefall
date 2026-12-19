@@ -50,11 +50,10 @@ _COMPLETE = re.compile(
     rf"(?:please )?(?:(?:scroll|page) (?:up|down){_AMOUNT}|scroll (?:left|right){_AMOUNT}|zoom (?:in|out){_AMOUNT}"
     rf"|go (?:back|forward)|(?:next|previous) (?:tab|page)|pause|resume|mute|unmute"
     rf"|volume (?:up|down)|turn it (?:up|down){_AMOUNT})(?: please)?")
-# A scroll with any amount: all that may come before a stop, and, with a place, all that only adds
-# to a scroll already sent.
+# A scroll with any amount and no place: all that may come before a stop, and all that only adds to
+# a scroll already sent.
 _SCROLL_BY = re.compile(r"(?:please )?(?:scroll|page) (?:up|down|left|right)(?: (?:a|bit|little|lot|tiny|few|couple|of|lines?"
                         rf"|just|quite|some|much|even|more|again|slightly|further|please|\d+|{'|'.join(NUMBERS)}))*")
-_MORE_SCROLL = re.compile(_SCROLL_BY.pattern + r"(?: (?:in|on) (?:the|this)(?: (?!and\b|then\b)[\w']+){1,3})?")
 # A mark that ends in one of these nouns closes early: "circle the Save" may still grow into
 # "Save draft button". "tab", "menu", "bar" and "box" can grow too ("tab bar", "menu item").
 _MARK_NOUNS = {"button", "link", "field", "checkbox"}
@@ -105,7 +104,7 @@ def stands_alone(text: str) -> bool:
     """Speech right after an early close that starts a request of its own ("open mail"), unlike
     "to the bottom". Deleting, closing or sending is left out: those keep the words before them."""
     words = [w for w in _words(text).split(" ") if w not in {"please", "now", "and", "then", "ok", "okay"}]
-    if len(words) > 1 and (text.rstrip().endswith("?") or words[0] in {"what", "why", "how", "who", "does", "is", "are", "can"}):
+    if text.rstrip().endswith("?") or (len(words) > 1 and words[0] in {"what", "why", "how", "who", "does", "is", "are", "can"}):
         return True
     return complete_command(text) or (len(words) > 1 and words[0] in {
         "circle", "mark", "point", "open", "launch", "click", "press", "type", "search", "find", "show", "go", "switch", "select",
@@ -426,10 +425,10 @@ class LocalSpeechStream:
                 return
             courtesy = bool(u.lead) and _words(text) in {"please", "thanks", "thank you"}
             # "scroll down... a lot": the scroll was already asked for, so more of it sends no second
-            # one. Only known amounts and a place count: losing a real request is worse.
+            # one. Only known amounts count: a place names another target, and losing a request is worse.
             # ponytail: what was said after the pause is lost. Sending only the difference needs
             # the agent to know what the first scroll did.
-            more = u.near and u.lead_id == self._asked and _MORE_SCROLL.fullmatch(_words(f"{u.lead} {text}"))
+            more = u.near and u.lead_id == self._asked and _SCROLL_BY.fullmatch(_words(f"{u.lead} {text}"))
             if courtesy or more:
                 if u.lead_id == self._asked:
                     self._asked = u.id  # so a third part still knows the request went out

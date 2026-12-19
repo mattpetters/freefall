@@ -555,7 +555,7 @@ def test_short_words_after_an_early_close(first, rest, outcomes):
 
 @pytest.mark.parametrize("rest", ["a little more", "a bit more", "a little bit more", "a lot more", "again",
                                   "just a little", "quite a lot", "a few lines", "a couple more", "even more",
-                                  "a little more in the sidebar", "A little more?", "In the sidebar?"])
+                                  "A little more?"])
 def test_more_of_the_same_scroll_is_not_a_second_request(rest):
     async def go():
         w = World()
@@ -586,7 +586,11 @@ def test_a_courtesy_between_the_scroll_and_the_amount_adds_no_request():
 @pytest.mark.parametrize("rest", ["and close the window", "then delete it", "undo that", "all the way to the bottom",
                                   "summarize this page", "tell me what it says", "new tab", "refresh the page",
                                   "minimize the window", "download the file", "I need the invoice",
-                                  "in the sidebar and close the window", "What does it do?", "What's on this page?",
+                                  "in the sidebar and close the window", "What does it do?",
+                                  "in the sidebar", "a little more in the sidebar", "In the sidebar?",
+                                  "in the sidebar click Save", "on the page click OK", "in the chat say hi",
+                                  "in the terminal run tests", "in the sidebar. Close it.", "In the document, what's this?",
+                                  "Why?", "Now what?", "What's on this page?",
                                   "Did that work?", "Where is the save button?"])
 def test_something_new_after_an_early_command_still_reaches_the_planner(first, rest):
     async def go():
