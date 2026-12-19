@@ -272,7 +272,7 @@ what was said, in memory only. It answers requests about the moment when the use
 - `Timeline.shown` gives the picture that was on screen then. Between two equal sightings it counts as unchanged.
   Before a different one, it counts only if the new picture came more than 250 ms after the moment, plus the
   uncertainty, and the app seems to have seen the change: it reported one, all differences are inside `changed_rect`,
-  and the brain finds no part that is too faint in the app's brightness (a step of 6 of 255 or less). The app compares brightness at a grid of points. It
+  and the brain finds no part that is too faint in the app's brightness (a step of 8 of 255 or less; the app's own step is 6). The app compares brightness at a grid of points. It
   misses a change from red to an equally bright green, or a very small one, and sends it up to a second late, with a
   heartbeat or with another change. If the brain finds such a part, Freefall asks. It does not find every one (limit 2).
   It also asks while there is no next sighting. Colorful changes of a large area often have such a part, so they lead to more questions.
