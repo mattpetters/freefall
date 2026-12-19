@@ -319,6 +319,45 @@ def test_input_waits_while_the_user_may_be_interrupting_and_resumes_after_noise(
     assert app.lines() == ["click 140 110"] and app.of("live.dispatch")[-1]["paused"] is False
 
 
+def test_speech_that_starts_during_the_last_window_check_still_holds_input_back(live):
+    async def scenario(app):
+        answer, interrupted = app.answer, []
+
+        async def slow_bind(kind, d):
+            if kind == "live.bindFrame" and not interrupted:
+                interrupted.append(len(app.commands()))
+                app.said = "[noise]"
+                app.hear(tone(0.3))
+                await app.until(lambda: app.backend.stream.paused)
+                await answer(kind, d)
+                await asyncio.sleep(0.2)
+                interrupted.append(len(app.commands()))
+                app.hear(silence(1.0))
+            else:
+                await answer(kind, d)
+        app.answer = slow_bind
+        await app.say("click Save")
+        assert interrupted == [0, 0]
+
+    app = live(scenario, mode="drive")
+    assert app.lines() == ["click 140 110"] and len(app.of("live.bindFrame")) == 2
+
+
+def test_input_is_refused_when_the_screen_stopped_arriving(live):
+    async def scenario(app):
+        app.approve = None
+        await app.say("click Save", wait=False)
+        await app.until(lambda: app.of("confirm.request"))
+        app.screen.cancel()
+        await asyncio.sleep(1.8)  # longer than a frame may be old
+        app.approve = True
+        await app.tell("confirm.reply", confirm_id=app.of("confirm.request")[0]["confirm_id"], approved=True)
+        await app.idle()
+
+    app = live(risky(scenario))
+    assert not app.commands() and "Nothing was sent" in app.notices()[-1]
+
+
 @pytest.mark.parametrize("scope", ["user-input", "escape"])
 def test_takeover_kills_a_delayed_planner_reply(live, scope):
     async def scenario(app):
