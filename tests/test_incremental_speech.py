@@ -145,6 +145,9 @@ def run(coro):
     ("open google", 200, 900, 900),  # may still grow
     ("scroll down,", 200, 900, 900),  # punctuation says more is coming
     ("close window", 200, 900, 900),  # not on the reversible list
+    ("circle the Save button", 300, 800, 300),
+    ("circle the Save", 300, 800, 800),  # may still grow into "Save draft button"
+    ("click the Save button", 300, 800, 800),  # sends input, so it keeps the long wait
 ])
 def test_endpoint_is_short_only_for_complete_commands(text, short, long, expected):
     async def go():
@@ -186,7 +189,8 @@ def test_prepares_before_the_end_and_gives_exactly_one_final():
 
 
 @pytest.mark.parametrize("first,gap,rest", [
-    ("open", 600, "google chrome"), ("scroll", 500, "down"), ("search for", 700, "blue shoes")])
+    ("open", 600, "google chrome"), ("scroll", 500, "down"), ("search for", 700, "blue shoes"),
+    ("circle the Save", 500, "draft button")])
 def test_mid_clause_pause_stays_one_command(first, gap, rest):
     async def go():
         w = World(short_ms=200, long_ms=900)
@@ -532,7 +536,9 @@ def test_speech_after_an_early_close_is_not_a_command_of_its_own(first, gap, res
 
 @pytest.mark.parametrize("first,rest,outcomes", [
     ("stop", "it please", {"stop": 2}), ("scroll down", "please", {"final": 1, "courtesy": 1}),
-    ("scroll down", "stop", {"final": 1, "stop": 1})])
+    ("scroll down", "stop", {"final": 1, "stop": 1}), ("scroll down", "a lot", {"final": 1, "qualifier": 1}),
+    ("scroll down", "five lines", {"final": 1, "qualifier": 1}), ("scroll down", "to the bottom", {"final": 2}),
+    ("circle the Save button", "please", {"final": 1, "courtesy": 1})])
 def test_short_words_after_an_early_close(first, rest, outcomes):
     async def go():
         w = World(busy=first == "stop")
@@ -723,12 +729,19 @@ def test_phrase_rules():
     for t in ("stop the music", "don't stop", "click the stop button", "bus stop", ""):
         assert not is_stop(t) and not retracts(t), t
     for t in ("Scroll… actually stop.", "scroll actually stop", "open settings, no, never mind", "scroll down. No stop!",
-              "scroll down, wait stop", "Scroll down. Stop."):
+              "scroll down, wait stop", "Scroll down. Stop.", "Scroll down, stop.", "Scroll down stop",
+              "Click Save, stop.", "scroll down please stop scrolling"):
         assert retracts(t), t
     for t in ("find a route with no stop", "Find a route, no stop.", "click no cancel", "scroll down wait stop",
               "Did it actually stop?", "book a non-stop"):
         assert not retracts(t), t
     assert unclear("click no cancel") and unclear("scroll down wait stop") and not unclear("a route with no stop")
+    assert is_stop("Stop the task.") and is_stop("cancel that task") and not is_stop("stop the task manager")
+    for t in ("circle the Save button", "Okay, highlight the Help link please."):
+        assert complete_command(t), t
+    for t in ("circle the Save", "circle the button", "circle the Save button and", "circle the Save button...",
+              "circle the menu bar", "don't circle the Save button", "click the Save button"):
+        assert not complete_command(t), t
     assert stands_alone("then open mail") and not stands_alone("to the bottom") and not stands_alone("delete it")
     for t in ("Scroll down.", "scroll down a little more please", "Go back", "next tab"):
         assert complete_command(t), t

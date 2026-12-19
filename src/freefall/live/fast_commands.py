@@ -81,11 +81,46 @@ def normalize(text: str) -> str:
 
 
 def readings(target: str) -> list[str]:
-    """What `target` may name, longest first: "No thanks please", "No thanks", "No"."""
+    """What `target` may name, longest first: "Save thanks please", "Save thanks", "Save".
+
+    "No thanks" is never read as "No": there the thanks is part of the refusal.
+    """
     out = [target]
     while (shorter := LAST_POLITE.sub("", out[-1])) != out[-1]:
+        if shorter.lower() == "no" and "thank" in out[-1][len(shorter):].lower():
+            break
         out.append(shorter)
     return out
+
+
+def request(text: str) -> tuple[IntentKind, str, int, int] | None:
+    """(kind, target, dx, dy) if the whole sentence is one simple command."""
+    heard = " ".join(text.translate(QUOTES).split())
+    return _simple(TRAIL.sub("", LEAD.sub("", heard)))
+
+
+def _simple(said: str) -> tuple[IntentKind, str, int, int] | None:
+    if m := SCROLL.match(said):
+        if COMPLEX.search(said):
+            return None
+        lines = FEW_LINES if m["few"] else MANY_LINES if m["many"] else LINES
+        if m["n"]:
+            lines = int(m["n"]) if m["n"].isdecimal() else NUMBERS.get(m["n"].lower(), 0)
+        target = m["target"] or ""
+        if not 1 <= lines <= 100 or POINTING.match(target) or len(target) > 400:
+            return None
+        lines = -lines if m["way"].lower() in ("up", "left") else lines
+        across = m["way"].lower() in ("left", "right")
+        return IntentKind.SCROLL, target, lines if across else 0, 0 if across else lines
+    mark = MARK.match(said)
+    m = mark or SELECT.match(said)
+    if m is None:
+        return None
+    target = m["target"]
+    if (COMPLEX.search(LABEL_NEGATION.sub("", target)) or POINTING.match(target) or len(target) > 400
+            or not mark and m["verb"].lower() in ("press", "hit", "tap", "push") and KEYS.match(target)):
+        return None
+    return (IntentKind.MARK if mark else IntentKind.SELECT), target, 0, 0
 
 
 class FastCommandParser:
@@ -112,7 +147,7 @@ class FastCommandParser:
             return Abstention(reason=Reason.INCOMPLETE)
         if NEGATIVE.match(said) and not NEW_CLAUSE.search(said) and not COMMAND.search(NEGATED.sub("", said)):
             return Abstention(reason=Reason.UNSUPPORTED)  # nothing to do, and nothing a planner may act on
-        simple = self._simple(said)
+        simple = _simple(said)
         if simple is None:
             # A planner acts, so it never starts from a prefix.
             return self._intent(speech, IntentKind.PLAN, text=speech.text) if final else Abstention(reason=Reason.NOT_FINAL)
@@ -121,29 +156,6 @@ class FastCommandParser:
             ending = TRAIL.search(heard)
             target = " ".join([target, *re.findall(r"\w+", ending[0] if ending else "")])[:400]
         return self._intent(speech, kind, target=target, dx=dx, dy=dy)
-
-    def _simple(self, said: str) -> tuple[IntentKind, str, int, int] | None:
-        if m := SCROLL.match(said):
-            if COMPLEX.search(said):
-                return None
-            lines = FEW_LINES if m["few"] else MANY_LINES if m["many"] else LINES
-            if m["n"]:
-                lines = int(m["n"]) if m["n"].isdecimal() else NUMBERS.get(m["n"].lower(), 0)
-            target = m["target"] or ""
-            if not 1 <= lines <= 100 or POINTING.match(target) or len(target) > 400:
-                return None
-            lines = -lines if m["way"].lower() in ("up", "left") else lines
-            across = m["way"].lower() in ("left", "right")
-            return IntentKind.SCROLL, target, lines if across else 0, 0 if across else lines
-        mark = MARK.match(said)
-        m = mark or SELECT.match(said)
-        if m is None:
-            return None
-        target = m["target"]
-        if (COMPLEX.search(LABEL_NEGATION.sub("", target)) or POINTING.match(target) or len(target) > 400
-                or not mark and m["verb"].lower() in ("press", "hit", "tap", "push") and KEYS.match(target)):
-            return None
-        return (IntentKind.MARK if mark else IntentKind.SELECT), target, 0, 0
 
     def _intent(self, speech: SpeechUpdate, kind: IntentKind, *, text="", target="", dx=0, dy=0) -> Intent:
         what = repr((speech.header.session, speech.utterance_id, speech.generation, kind.value, text, target, dx, dy))
