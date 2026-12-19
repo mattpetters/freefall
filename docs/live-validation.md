@@ -108,7 +108,7 @@ $PY tests/live_acceptance_run.py run --out $OUT/full --seeds 0-29 --arm off,conf
 
 `tests/live_acceptance_run.py` is the unchanged runner with four more families. In two of them the first request is
 valid, so its own click before the second phrase begins is no veto. Score those rows again with this file, not with
-`run.py`. The speech check compares the exact requests, so it must report findings 4 and 5 and the dropped command
+`run.py`. The stop measurements still count that click, so an action in flight at the stop is reported. The speech check compares the exact requests, so it must report findings 4 and 5 and the dropped command
 after a cut as different until they are fixed. Before any `scroll` result
 counts, show that a direct scroll moves FixtureApp's list (`scripts/live_eval/README.md`).
 

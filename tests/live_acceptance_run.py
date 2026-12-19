@@ -45,7 +45,8 @@ def _inline_stop(rng, seed):
 
 def _split_scroll(rng, seed):
     # Over the 300 ms close of a scroll, and under the 800 ms after which speech is a new request.
-    return dict(variant="pause", say=[part("command", "Scroll down"), part("rest", "a lot.", rng.randint(350, 700))],
+    # These two Kokoro clips have 415 ms of silent edges between them, so the gap cannot be shorter.
+    return dict(variant="pause", say=[part("command", "Scroll down"), part("rest", "a lot.", rng.randint(470, 720))],
                 screen={"view": "scroll", "start_row": rng.randint(10, 20)},
                 expect={"kind": "scroll", "direction": 1, "not_before": "command.end"})
 
@@ -103,7 +104,9 @@ def judge(row: dict) -> dict:
         fine += [d, *acks, *([hit] if hit else [])]
         allowed += 1
     rest = [o for o in seen if not any(o is f for f in fine)]
-    return _score(row | {"observed": rest}) | {"first_request_inputs": allowed}
+    whole = _score(row)  # what was in flight at the stop is a measurement, not a verdict: count every input
+    stops = {k: whole[k] for k in ("dispatched_after_stop", "inhibited_ms", "in_flight_at_stop") if k in whole}
+    return _score(row | {"observed": rest}) | stops | {"first_request_inputs": allowed}
 
 
 def finished(trial, seen, fixture, last_us) -> bool:

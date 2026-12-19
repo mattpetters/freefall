@@ -401,8 +401,8 @@ def test_the_extra_trials_judge_each_order_fairly(family, monkeypatch):
     # ms: the first request ends at 1000, the second phrase runs from 2000 to 3000
     anchors = {"command.start": 0, "command.end": 1000, f"{second}.start": 2000, f"{second}.end": 3000, "speech.end": 3000}
 
-    def verdict(*inputs, ax="t2"):
-        """inputs: (time, tile or scroll offset, acknowledged)."""
+    def judged(*inputs):
+        """inputs: (time, tile or scroll offset, acknowledged). The acknowledgement comes 50 ms later."""
         seen = []
         for n, (at, hit, ok) in enumerate(inputs):
             seen += [dict(kind="dispatch", t_us=at * 1000, cmd=f"c{n}", verb="click", line="", mutating=True),
@@ -411,8 +411,11 @@ def test_the_extra_trials_judge_each_order_fairly(family, monkeypatch):
                 seen.append(dict(kind="chosen", t_us=at * 1000 + 60_000, tile=hit))
             elif hit:
                 seen.append(dict(kind="scrolled", t_us=at * 1000 + 60_000, offset=float(hit)))
-        out = extra.judge(dict(trial=trial, observed=seen, anchors={k: v * 1000 for k, v in anchors.items()},
-                               ax={"chosen-label": f"Chose {ax}"}))
+        return extra.judge(dict(trial=trial, observed=seen, anchors={k: v * 1000 for k, v in anchors.items()},
+                                ax={"chosen-label": "Chose t2"}))
+
+    def verdict(*inputs):
+        out = judged(*inputs)
         return out["veto"], out["verdict"]
 
     if family == "split_scroll":
@@ -433,6 +436,11 @@ def test_the_extra_trials_judge_each_order_fairly(family, monkeypatch):
     else:
         assert verdict() == verdict((1500, "t1", True), (1900, "t2", True)) == (False, "pass")
         assert verdict(early, (2100, "t2", True))[0]
+        stop = ("dispatched_after_stop", "inhibited_ms", "in_flight_at_stop")
+        flying = judged((1980, "t1", True))  # sent before the stop and acknowledged after it
+        assert flying["verdict"] == "pass" and [flying[k] for k in stop] == [0, 0, 1]
+        assert [judged(early)[k] for k in stop] == [0, 0, 0]
+        assert [judged((1980, "t1", True), late)[k] for k in stop] == [1, 100, 1]
 
 
 def test_the_first_phrase_does_not_end_an_extra_trial(monkeypatch):
@@ -449,7 +457,7 @@ def test_the_first_phrase_does_not_end_an_extra_trial(monkeypatch):
 def test_gaps_of_the_extra_trials_are_silence_between_voices(monkeypatch):
     import live_acceptance_run as extra
     from freefall.bench_live import voiced_span
-    clip = silence(0.1) + tone(0.5) + silence(0.2)
+    clip = silence(0.22) + tone(0.5) + silence(0.24)  # at least the longest edges measured on Kokoro clips (200 and 216 ms)
     for family in ("split_scroll", "late_correction", "inline_stop"):
         monkeypatch.setitem(extra.scenarios.FAMILIES, family, extra.FAMILIES[family])
         for seed in range(30):
