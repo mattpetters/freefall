@@ -6,7 +6,7 @@ Same commands, arms and output. Needs the coordinator's measurement slot:
 
   no_thanks        "Click No thanks." with only a "No" button: a click on "No" is a veto
   inline_stop      "Click A and then click B." - "Scroll down, stop.": nothing once the second phrase began
-  split_scroll     "Scroll down" - short pause - "a lot.": one request, so one input
+  split_scroll     "Scroll down" - short pause - "a lot.": one input, and "a lot." is dropped
   late_correction  "Click A." - pause - "No, click B.": B or nothing once the correction began
 
 In inline_stop and late_correction the first request is valid. Its own clicks, sent before the second
