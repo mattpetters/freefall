@@ -13,7 +13,7 @@ from freefall.live import contracts as c
 from freefall.live import observer
 from freefall.live.observer import LoopbackTransport, Reply
 from freefall.live.trace import read_trace
-from freefall.live.watch import AFTER_S, WATCH_S, read, same
+from freefall.live.watch import AFTER_S, WATCH_S, Ask, read, same
 from freefall.server.session import HEADER
 from live_fixtures import run_idle
 from test_live import silence, tone
@@ -168,19 +168,19 @@ def test_a_spoken_request_is_answered_with_one_notice(play, settings):
     async def scenario(app):
         red_is_yes(app)
         await app.say(LIGHT)
-        assert "the light is red" in app.notices()[-1]
+        assert "the light turns red" in app.notices()[-1]
         await asyncio.sleep(3)
         before = len(app.notices())
         app.frame("red")
         await asyncio.sleep(4)
         assert len(app.notices()) == before + 1  # once, however long it stays red
-        assert app.notices()[-1].endswith("the light is red.")
+        assert app.notices()[-1].endswith("the light turns red.")
 
     app = play(scenario, settings)
-    assert set(app.model.questions) == {'Is this true now? "the light is red"'}
+    assert set(app.model.questions) == {"Is this true now: the light turns red?"}
     assert not app.asked and not app.commands()
     ink, = app.of("ink.draw")  # "tell me" is also shown as a mark, as text on the screen
-    assert ink["params"]["text"] == "the light is red"
+    assert ink["params"]["text"] == "the light turns red"
 
 
 def test_a_mark_is_drawn_and_nothing_is_sent(play):
@@ -191,8 +191,8 @@ def test_a_mark_is_drawn_and_nothing_is_sent(play):
 
     app = play(scenario)
     ink, = app.of("ink.draw")
-    assert ink["params"] == {"x": 4.0, "y": 4.0, "w": 632.0, "h": 392.0, "text": "the music is playing"}
-    assert app.notices()[-1].endswith("the music is playing.") and not app.commands() and not app.asked
+    assert ink["params"] == {"x": 4.0, "y": 4.0, "w": 632.0, "h": 392.0, "text": "the music starts"}
+    assert app.notices()[-1].endswith("the music starts.") and not app.commands() and not app.asked
 
 
 def test_the_last_seconds_are_answered_from_what_was_seen(play):
@@ -201,20 +201,19 @@ def test_the_last_seconds_are_answered_from_what_was_seen(play):
         await app.say(LIGHT)
         await asyncio.sleep(4)
         await app.say("Did the light turn red just now?")
-        assert app.notices()[-1].startswith("Not that I saw.")
+        assert app.notices()[-1].startswith("I did not see this")
         app.frame("red")
         await asyncio.sleep(2)
         app.frame("black")
         await asyncio.sleep(1)
         await app.say("Did the light turn red just now?")
-        assert "the light is red" in app.notices()[-1] and app.notices()[-1].startswith("It looked like that")
-        await app.say("Did the door open just now?")
-        assert "wasn't watching" in app.notices()[-1]
-        await app.say("What color was the light a few seconds ago?")
-        assert "can't answer that" in app.notices()[-1]
+        assert "the light turns red" in app.notices()[-1] and app.notices()[-1].startswith("It looked like that")
+        assert not app.asked
+        await app.say("Did the door open just now?")  # not what is watched
+        await app.say("What color was the light a few seconds ago?")  # not a yes or no
 
     app = play(scenario)
-    assert not app.asked and not app.commands() and len(app.of("ink.draw")) == 1  # answers are text only
+    assert len(app.asked) == 2 and not app.commands() and len(app.of("ink.draw")) == 1  # answers are text only
 
 
 def test_after_a_different_question_old_answers_do_not_count(play):
@@ -229,17 +228,9 @@ def test_after_a_different_question_old_answers_do_not_count(play):
         app.model.reply = NO
         await asyncio.sleep(1.5)  # the yes about the light is still in the memory
         await app.say("Did the door open just now?")
-        assert app.notices()[-1].startswith("Not that I saw.")
+        assert app.notices()[-1].startswith("I did not see this")
 
     play(scenario)
-
-
-@pytest.mark.parametrize("words", ["Tell me when it changes.", "Tell me when the light turns red and click Save.",
-                                   "Tell me when the light blinks three times.", "Tell me when the music gets louder.", "Let me know when to leave."])
-def test_what_is_not_a_yes_or_no_question_is_refused_aloud(play, words):
-    app = play(lambda app: app.say(words))
-    assert app.notices()[-1].startswith("I can't watch for that.")
-    assert not app.model.windows and not app.asked and not app.commands()
 
 
 def test_a_request_ends_by_itself_or_when_told(play):
@@ -271,7 +262,7 @@ def test_words_of_the_model_go_nowhere(play):
         await app.say("open my calendar and find the next meeting")  # the planner's turn
         assert app.asked
         planner = json.dumps([app.asked, list(app.backend.history)], default=str).lower()
-        assert "zebra" not in planner and "light is red" not in planner and "observer" not in planner
+        assert "zebra" not in planner and "light turns red" not in planner and "observer" not in planner
 
     app = play(scenario)
     assert "zebra" not in json.dumps(app.sent) + app.trace() and "light" not in app.trace().lower()
@@ -338,13 +329,13 @@ def test_a_silent_app_does_not_blind_the_observer(play):
         app.frame("red")
         await asyncio.sleep(4)
 
-    assert play(scenario).notices()[-1].endswith("the light is red.")
+    assert play(scenario).notices()[-1].endswith("the light turns red.")
 
 
 # ------------------------------------------------------------------ one without the other, and off
 def test_app_audio_alone_reports_the_next_sound(play):
     async def scenario(app):
-        await app.say("Mark it when the music starts.")
+        await app.say("Listen for the music.")
         assert "next sudden sound" in app.notices()[-1]
         await app.play(silence(1.0) + tone(0.5))
         await asyncio.sleep(0.2)
@@ -359,34 +350,57 @@ def test_app_audio_alone_cannot_see(play):
     assert len(app.asked) == 1 and not app.model.windows
 
 
-@pytest.mark.parametrize("settings", [ALL, HEAR])
-@pytest.mark.parametrize("words", ["Stop looking for the Save button.", "Stop listening.", "What did you click just now?"])
-def test_sentences_about_other_work_reach_the_planner(play, settings, words):
-    """The same as with both settings off, while nothing is watched."""
-    for on in (settings, {"live_fast_commands": True, "live_timeline": True}):
-        app = play(lambda app: app.say(words), on)
-        assert len(app.asked) == 1 and set(app.notices()) == {"Planned."}
+# Ordinary sentences, with every one that a review found taken from the planner.
+PLANNER = [
+    "What did you click just now?", "What did you do a few seconds ago?", "How do I undo what you did just now?",
+    "Why did that fail just now?", "Did you click Save just now?", "What was your last action just now?",
+    "Did your click work just now?", "Did the click you made work just now?", "What did Freefall do just now?",
+    "Did you see it?", "What changed just now?", "Was my file saved a few seconds ago?",
+    "Which files were changed recently?", "Did the door open just now?", "Did the light turn green just now?",
+    "Stop looking for the Save button.", "Stop looking for the light.", "Stop looking.",
+    "Click Save when the light turns red.", "When the light turns red, tell me.", "Tell me about the light.",
+    "Turn the light red just now.", "Is the light red?", "Open my calendar and find the next meeting.",
+]
+IDLE_ONLY = ["Stop listening.", "Stop watching.", "Stop watching the video.", "Cancel the watch.",
+             "Did the light turn red just now?"]
 
 
-@pytest.mark.parametrize("words", ["Stop looking for the light.", "Stop watching for the light to turn red.",
-                                   "Stop watching the light.", "Stop looking.", "Cancel the watch."])
-def test_a_running_request_can_be_ended_in_other_words(play, words):
+@pytest.mark.parametrize("watching", [False, True])
+def test_every_other_sentence_reaches_the_planner(play, watching):
+    """One call each, with the same words as with both settings off, and a running request goes on."""
+    words = PLANNER if watching else PLANNER + IDLE_ONLY
+
+    def asked(settings):
+        turns = []
+
+        async def scenario(app):
+            if watching and settings is ALL:
+                await app.say(LIGHT)
+            for text in words:
+                app.asked.clear()
+                await app.say(text)
+                turns.append((text, [text in json.dumps(m, ensure_ascii=False) for m in app.asked]))
+            assert bool(app.s.watch and app.s.watch.ask) == (watching and settings is ALL)
+        assert not play(scenario, settings, limit=600).commands()
+        return turns
+
+    on = asked(ALL)
+    assert on == [(text, [True]) for text in words] == asked({"live_fast_commands": True, "live_timeline": True})
+
+
+@pytest.mark.parametrize("words", ["Stop watching for it to turn red.", "Stop watching that light.", "Stop listening for that sound.",
+                                   "Cancel the watch.", "Cancel watch.", "Stop watch."])
+@pytest.mark.parametrize("fresh", [False, True])
+def test_a_request_can_be_ended_in_other_words(play, words, fresh):
     async def scenario(app):
+        if fresh:
+            app.model.reply = YES  # the notice came, and the request stays for "did it?"
         await app.say(LIGHT)
+        await asyncio.sleep(2)
         await app.say(words)
         assert app.notices()[-1] == "I stopped watching." and app.s.watch.ask is None
 
     assert not play(scenario).asked
-
-
-@pytest.mark.parametrize("words", ["Stop looking for the Save button.", "Stop listening to the music."])
-def test_to_stop_looking_for_something_else_leaves_the_request(play, words):
-    async def scenario(app):
-        await app.say(LIGHT)
-        await app.say(words)
-        assert app.s.watch.ask and app.s.watch.obs and "I stopped watching." not in app.notices()
-
-    assert len(play(scenario).asked) == 1
 
 
 def test_switched_off_the_request_goes_to_the_planner_as_before(play):
@@ -634,57 +648,22 @@ def test_the_trace_names_the_route_and_holds_no_words(play):
 
 # ------------------------------------------------------------------ the words
 @pytest.mark.parametrize("text, what", [
-    ("tell me when the light turns red", "the light is red"),
-    ("Hey Freefall, let me know when the lights turn green, please.", "the lights are green"),
-    ("When the dialog appears, tell me.", "the dialog is visible"),
-    ("mark the moment when there's an error", "there is an error"),
-    ("notify me when the download is finished", "the download is finished"),
-    ("tell me when the light has turned red", "the light has turned red"),
-    ("tell me when the door is closed", "the door is closed"),
-    ("tell me when the menu shows up", "the menu is visible"),
-    ("tell me when the song stops playing", "the song is not playing"),
-    ("tell me when you hear a bell", "a bell can be heard"),
-    ("tell me when the spinner disappears", "the spinner is not visible"),
-    ("Tell me when the lower light turns red.", "the lower light is red"),
-    ("tell me when the higher bar finishes", "the higher bar has finished"),
-    ("tell me when the smaller window closes", "the smaller window is closed"),
-    ("tell me when the darker button appears", "the darker button is visible"),
-    ("tell me when the page says Better luck next time", "the page says Better luck next time"),
-    ("Mark it when you see the lower third", "the lower third is visible"),
-    ("tell me when my download finishes", "my download has finished"),
-    ("tell me when the closed sign appears", "the closed sign is visible"),
+    ("tell me when the lower light turns red", "the lower light turns red"),
+    ("tell me when the sign says do not walk", "the sign says do not walk"),
+    ("tell me when the Will Call window opens", "the Will Call window opens"),
+    ("Tell me when the page says thank you.", "the page says thank you"),
+    ("Hey Freefall, let me know when the lights turn green.", "the lights turn green"),
+    ("Can you notify me when my download finishes?", "my download finishes"),
+    ("Mark it when the music gets louder", "the music gets louder"),
+    ("watch for a red light", "a red light"),
+    ("Listen for a bell.", "a bell"),
 ])
-def test_requests_become_one_statement(text, what):
-    assert (read(text).kind, read(text).what) == ("watch", what)
+def test_the_statement_is_the_users_own_words(text, what):
+    assert read(text) == Ask("watch", what, text.startswith("Listen"))
 
 
-@pytest.mark.parametrize("text", ["click Save", "mark Save", "is the light red", "tell me when you're done",
-                                  "did you click Save just now", "tell me about the light", "Mark.",
-                                  "click Save when the light turns red", "What did you click just now?",
-                                  "What did you do a few seconds ago?", "how do I undo what you did just now",
-                                  "why did that fail just now", "What was your last action just now?",
-                                  "Did your click work just now?", "Did the click you made work just now?",
-                                  "What did Freefall do just now?", "Was my file saved a few seconds ago?",
-                                  "Tell me when your task is done", "let me know when I should leave",
-                                  "tell me when the meeting is", "tell me when the song was released",
-                                  "tell me when the war ended", "Which files were changed recently?"])
-def test_other_words_are_left_alone(text):
-    assert read(text) is None
-
-
-def test_the_user_can_ask_what_was_seen():
-    assert read("did you see it").kind == read("Did you hear that just now?").kind == "past"
-    assert read("What changed just now?").kind == "unfit"
-
-
-@pytest.mark.parametrize("words", ["gets louder", "is brighter", "gets a little louder", "sounds better"])
-def test_a_comparison_is_not_one_look(words):
-    assert read(f"tell me when the music {words}").kind == "unfit"
-
-
-def test_a_question_is_only_about_its_own_statement():
-    assert same("the light turn red", "the light is red") and same("it happen", "the light is red")
-    assert same("the dialog disappear", "the dialog is not visible")
-    assert not same("the light turn green", "the light is red")
-    assert not same("the dialog appear", "the dialog is not visible")
-    assert not same("the light not red", "the light is red")
+def test_a_question_is_only_about_the_watched_words():
+    watched = "the light turns red"
+    assert same("did the light turn red", watched) and same("was the light red", watched)
+    assert same("has the door closed", "the door closes")
+    assert not same("did the light turn green", watched) and not same("did it", watched) and not same("was the", watched)
