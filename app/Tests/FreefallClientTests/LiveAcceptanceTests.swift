@@ -97,6 +97,24 @@ import Testing
         #expect(activated == returns && s.returnApp == nil)
     }
 
+    /// Where the two media stamps come from. The brain places sound and pictures on one timeline with them:
+    /// both are read from the session clock when the chunk is sent or the frame is encoded.
+    @MainActor @Test func mediaIsStampedWithTheSessionClock() throws {
+        let s = try session()
+        let start = s.clock.now()
+        let first = s.micFrame(Data([1, 2]), seq: 7), second = s.micFrame(Data([3, 4]), seq: 8)
+        #expect(start <= first.ts && first.ts <= second.ts && second.ts <= s.clock.now())
+        #expect(first.kind == .pcm16 && first.seq == 7 && first.payload == Data([1, 2]))
+        #expect(try MediaFrame.decode(first.encoded()) == first)  // the stamp survives the wire exactly
+
+        var frames = [CapturedFrame]()
+        let capturer = ScreenCapturer(options: CaptureOptions(), clock: s.clock) { frames.append($0) }  // never started
+        let before = s.clock.now()
+        capturer.send(Data([0]), width: 4, height: 4, changed: nil, area: capturer.display, windows: nil)
+        let frame = try #require(frames.first)
+        #expect(before <= frame.ts && frame.ts <= s.clock.now())
+    }
+
     /// Finding 7. The planner is thinking or the user is being asked, so no command is in flight.
     /// The user takes the mouse. The brain never hears of it.
     @MainActor @Test func takeoverWithNothingInFlightReachesTheBrain() throws {

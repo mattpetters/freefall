@@ -281,7 +281,12 @@ public final class ClientSession {
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
         soundListener?.feed(chunk)
-        connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
+        connection.send(media: micFrame(chunk, seq: seq))
+    }
+
+    /// The stamp is the time of sending, so it comes after the chunk's last sample. The brain relies on that.
+    func micFrame(_ chunk: Data, seq: UInt32) -> MediaFrame {
+        MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk)
     }
 
     public func endAudio(cancel: Bool = false) {

@@ -3,8 +3,9 @@
 The experimental Live paths (fast commands, screen history, app audio, the
 audiovisual observer) share the types in `src/freefall/live/contracts.py` and
 the redacted trace in `src/freefall/live/trace.py`. Fast commands run in local
-Live (see [Fast commands at run time](#fast-commands-at-run-time)). The other three
-are not connected yet. All four are off by default.
+Live (see [Fast commands at run time](#fast-commands-at-run-time)), and so does the screen
+history (see [Screen history at run time](#screen-history-at-run-time)). App audio and the
+observer are not connected yet. All four are off by default.
 
 ## Example
 
@@ -71,12 +72,15 @@ different moments. Never use the app's numbers as session time. Convert them to
 If no mapping exists, the mapper returns `Abstention(UNMAPPED_CLOCK)`. A producer
 may then use the arrival time with `basis=receipt` and a wide uncertainty.
 
-What the app stamps today (from the Swift source, not measured):
+What the app stamps today (from the Swift source, pinned by `mediaIsStampedWithTheSessionClock`. The
+delays before the stamp are not measured):
 
 - Microphone chunks (media kind 2) carry the time of sending, after capture.
-  `Session.media` drops that stamp.
+  With `live_timeline` the brain places each chunk by that stamp and its sequence number, before the
+  audio queue. Without it, the stamp is ignored and the arrival time counts.
 - Frames (kind 1) carry the time after JPEG encoding, not the display time.
-  `Session.media` keeps it as `meta["client_ts"]`. `Frame.t` is the arrival time.
+  `Session.media` keeps it as `meta["client_ts"]`. `Frame.t` is the arrival time. With `live_timeline`
+  the stamp sets the time in the `FrameRef`.
 
 Both are `basis=client`.
 
@@ -185,6 +189,9 @@ current state. `Config.live_request` gives the settings of an app that sends non
 | `unavailable: missing` | Local Live has no check that speech is meant for Freefall. |
 | `unavailable: unsupported` | A cloud Live provider runs. It hears and plans by itself. |
 
+`live_timeline` has the same states. Only fast commands use the history, so it runs with them or not at
+all: with `live_fast_commands` off it reports `unavailable: missing`.
+
 ### `live.dispatchFence.v1`
 
 The brain's last check happens before the command crosses the socket. With this
@@ -240,7 +247,7 @@ microphone -> LocalSpeechStream -> FastCommandParser -> LocalTargetResolver -> T
   Once a target was found and then lost, Freefall says so and does nothing.
 - A tool call from a planner reply that comes after a stop, takeover or correction is refused.
 - Targets come from accessibility only. No text recognition (OCR) is connected.
-- Until checkpoint I2, frames and sound carry their arrival time (`basis=receipt`) with an
+- Without `live_timeline`, frames and sound carry their arrival time (`basis=receipt`) with an
   assumed uncertainty of 200 ms.
 
 It needs a `local:` Live provider and a decider that checks speech. In the Mac app, only
@@ -248,6 +255,36 @@ the app's own switch counts: the app sends its settings when it connects, and th
 the config. Switching it off changes a running session at once, and Live goes on without it.
 For a client that sends no settings, such as a test runner, use `live_fast_commands = true`
 in the config or `FREEFALL_LIVE_FAST_COMMANDS=true`. That needs a restart of the brain.
+
+## Screen history at run time
+
+With `live_timeline` on, `Session.history` (`live/history.py`) keeps the last 8 seconds of the screen and of
+what was said, in memory only. It answers requests about the moment when the user said something:
+
+| The user says | What happens |
+|---|---|
+| "Mark." | Freefall confirms it. Any other words can name a moment too, also words that were not for Freefall. |
+| "What color was the light when I said mark?" | The planner's model gets that one old picture and the question, with no tools and no chat history. Its answer is shown. |
+| "Click the Save button that was there when I said mark" | The old screen only says which element is meant. It is found again on the newest frame, and only that place is used. The risk check, the confirmation and the last check are the same as for every click. |
+
+- The moment is the middle of the spoken words. If the words are part of a longer sentence, they can be anywhere
+  in it, so the uncertainty grows by half the sentence.
+- `Timeline.shown` gives the picture that was on screen then. It relies on the app's 4 frames a second: the last
+  picture before the moment counts only if no different one came until 250 ms after it, plus the uncertainty. A
+  client that is slower than this must say so first. Nothing reports the rate today.
+- Freefall asks, and sends nothing, if the words were not heard or were heard twice, if the screen changed around that
+  moment, if frames are missing or were held by the privacy guard, if the moment is too old, or if the element is not on
+  the screen now. It never falls back to the planner, which sees only the present. Any change counts, also a blinking
+  cursor, so a busy screen leads to questions.
+- Only wordings with "when I said ..." or "at the moment I said ..." count as a request about the past. Other wordings,
+  such as "a moment ago", go the normal way and see the present.
+- Only frames that the privacy guard admitted get in. A held frame leaves a `Loss`, so nobody claims to know that time.
+- The memory is cleared at once, before anything else runs, on a guard trip, a stop or takeover, another app in front
+  (without a target app), another display, Live off, a closed connection, and when `live_timeline` or
+  `live_fast_commands` goes off. An answer in progress is dropped. A new connection starts empty.
+
+To go back, switch "Screen history" off in the app, or set `live_timeline = false` for a client that sends no settings.
+It takes effect in the running session, and arrival times count again.
 
 ## Trace
 
@@ -265,7 +302,7 @@ error stops the trace, prints one line and leaves the session running.
 Set `log_sessions` to write one file per session with Live:
 `<runs_dir>/live-trace/<session>.jsonl`. It is off by default. The old speech path writes
 `speech_start`, `speech_end`, `planner`, `dispatch`, `ack` and `verify`, so the two can
-be compared. Nothing writes `lookup` or `mark_visible` yet.
+be compared. `lookup` is written for each request about a past moment. Nothing writes `mark_visible` yet.
 
 ## Fixtures
 
