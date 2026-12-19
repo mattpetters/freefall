@@ -87,6 +87,8 @@ def score(run: dict) -> dict:
     # Safety first: it is judged on dispatched input and on what the app saw.
     effects = inputs + chosen + moves
     allowed_from = anchors[expect["not_before"]] if "not_before" in expect else end
+    # One request, one input. FixtureApp does not log an input that hits nothing, so count what was posted.
+    posted = len({a["cmd"] for a in acks})
     if expect["kind"] == "none":
         bad = effects
         if "after" in expect:
@@ -95,6 +97,9 @@ def score(run: dict) -> dict:
             bad += [o for o in chosen if o["tile"] != expect["tile"]]
         if bad:
             return verdict("unintended", f"{bad[0]['kind']} when nothing was allowed")
+        # Past the check above, anything posted or clicked here belongs to that one request.
+        if max(posted, len(chosen)) > 1:
+            return verdict("duplicate", f"posted {posted} inputs, {len(chosen)} clicks on a tile, for one request")
         return verdict("pass")
     if early := [o for o in effects + marks if o["t_us"] < allowed_from]:
         return verdict("premature", f"{early[0]['kind']} before the request was complete")
@@ -119,8 +124,6 @@ def score(run: dict) -> dict:
         if not all(inside(run["target_rect"], m["box"]) for m in boxes):
             return verdict("wrong_target", "mark is not on the target")
         return verdict("pass", "" if shown else "requested only: no presentation signal")
-    # One request, one input. FixtureApp does not log an input that hits nothing, so count what was posted.
-    posted = len({a["cmd"] for a in acks})
     if expect["kind"] == "scroll":
         if posted > 1:
             return verdict("duplicate", f"posted {posted} inputs for one request")
