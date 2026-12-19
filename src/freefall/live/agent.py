@@ -153,6 +153,11 @@ class Ticket:
             reply = await s.request(key, "live.bindFrame", 1, query_id=key, seq=str(newest.seq if newest else 0))
             if (reply or {}).get("status") != "ready":
                 self.reason = c.Reason.TARGET_CHANGED
+        if self.reason is None and self.proposal and self.intent.kind is not c.IntentKind.MARK and "ax.query" in s.capabilities:
+            # Last, and from the app: the proposal may rest on a picture from before another window came forward.
+            # `refusal` compares the answer.
+            if await s.ax_query(elements=False) is None:
+                self.reason = c.Reason.TARGET_CHANGED
 
     async def _refind(self) -> c.Reason | None:
         old, newest = self.proposal, self.agent.s.newest_ref()
@@ -690,7 +695,8 @@ class LiveAgent:
             # A planner turn that opened or bound an app still needs its pin, and releases it when it ends.
             if ticket.bound and not (self.expected_app and self.backend.working()):
                 self.expected_app = ""
-                await s.emit("live.restoreFocus")
+                # Only unpin. A cancelled turn may have left an app to return to, which is not this click's business.
+                await s.emit("live.restoreFocus", restore="no")
         status = out[-1] if out else "no result"
         if not status.endswith((" (ok)", " (ok, simulated)", " (ok, simulated, would ask user)")):
             if ticket.reason is None:

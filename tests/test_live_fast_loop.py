@@ -760,29 +760,74 @@ def test_a_client_with_one_target_app_names_the_window_too(live, numbered, switc
             tables.append(asyncio.get_running_loop().create_task(app.tell(
                 "ax.elements", table=f"e{window[0]}", frame_seq=app.seq, frame=[640, 400], elements=els, **named)))
         app.frame, app.s.target_app, tables = frame, "FixtureApp", []
+        in_windows(app, FULL, **({"window_id": 4} if numbered else {}))
         app.frame()
         app.approve = None
         await app.say("click Save", wait=False)
         await app.until(lambda: app.of("confirm.request"))
         if switch:
             window[0] = 5
-            if not numbered:
-                in_windows(app, SMALL, FULL)
+            in_windows(app, SMALL, FULL, **({"window_id": 5} if numbered else {}))
         app.frame("gray")
         app.approve = True
         await app.tell("confirm.reply", confirm_id=app.of("confirm.request")[0]["confirm_id"], approved=True)
         await app.idle()
-        assert bool(app.of("ax.query")) is not numbered
+        assert any(q.get("elements") is None for q in app.of("ax.query")) is not numbered
 
     app = live(risky(scenario), caps=[*APP_CAPS, "ax.elements"])
     assert len(app.commands()) == (not switch)
+
+
+@pytest.mark.parametrize("target_app", [None, "FixtureApp"])
+@pytest.mark.parametrize("mode, moment", [("background", "computer.safety.started"), ("drive", "live.bindFrame")])
+@pytest.mark.parametrize("after, new_frame", [(5, False), (5, True), (0, False), (None, False)])
+def test_the_window_is_asked_for_again_right_before_the_send(live, mode, moment, after, new_frame, target_app):
+    """It changes after the target was found, with no new picture or one that is not read yet."""
+    async def scenario(app):
+        in_windows(app, FULL, window_id=4)
+        answer, changed = app.answer, []
+        if target_app:
+            app.s.target_app = target_app
+            show = app.frame
+
+            def frame(*args, **kwargs):
+                show(*args, **kwargs)
+                tables.append(asyncio.get_running_loop().create_task(app.tell(
+                    "ax.elements", table="e1", frame_seq=app.seq, frame=[640, 400], window_id=4,
+                    elements=[dict(e, n=n) for n, e in enumerate(app.elements, 1)])))
+            app.frame, tables = frame, []
+            app.frame()
+
+        async def switch(kind, d):
+            if kind == moment and not changed:
+                changed.append(True)
+                app.screen.cancel()
+                in_windows(app, FULL, window_id=after)
+                switched = app.answer
+                if after is None:  # the app does not answer at all
+                    async def silent(kind, d):
+                        if kind != "ax.query":
+                            await switched(kind, d)
+                    app.answer = silent
+                if new_frame:
+                    app.frame("gray")
+            await answer(kind, d)
+        app.answer = switch
+        await app.say("click Save", wait=False)
+        await app.until(lambda: changed)
+        await app.idle()
+
+    app = live(scenario, mode=mode, caps=[*APP_CAPS, "ax.elements"])
+    assert not app.commands() and "Nothing was sent" in app.notices()[-1]
 
 
 # ----------------------------------------------------- corrections that are rejected
 @pytest.mark.parametrize("text", [
     "No, click Delete.", "Don't click Save.", "No.", "No, no, wait.", "Please don't.", "Not that one.", "No, not that.",
     "Actually, scroll down.", "Wait, the other button.", "No, I meant Delete.", "I said click Delete.", "No, that's wrong.",
-    "Click Delete instead.", "Oh no, don’t do that.", "Never mind.", "No thanks."])
+    "Click Delete instead.", "Oh no, don’t do that.", "Never mind.", "No thanks.",
+    "No, Export.", "Click Delete, not Save.", "Not the Save button.", "That's the wrong one.", "I don't want to save.",
+    "Wrong button.", "Delete, not Save.", "Export, not Save.", "No, I want Delete.", "No, leave it.", "Don't touch that."])
 def test_corrections_are_recognized(text):
     assert corrects(text)
 
@@ -790,12 +835,13 @@ def test_corrections_are_recognized(text):
 @pytest.mark.parametrize("text", [
     "Nice weather.", "No way!", "No problem at all.", "I don't know.", "Don't worry about it.", "Don't doubt me.", "Not bad.", "", "Actually, go ahead.",
     "The weather is nice, actually.", "Stop signs are red.", "I never said a word.", "No, it rained.", "Click Delete.",
-    "Wait for me outside.", "Nobody clicks Save."])
+    "Wait for me outside.", "Nobody clicks Save.", "No idea.", "No, go ahead.", "No, that's fine.", "No one came.",
+    "Not the best day.", "I'm tired, not hungry.", "Don't forget the milk.", "Nothing is wrong.", "I want to go home."])
 def test_other_speech_is_no_correction(text):
     assert not corrects(text)
 
 
-@pytest.mark.parametrize("words, sent", [("No, click Delete.", 0), ("Nice weather.", 1)])
+@pytest.mark.parametrize("words, sent", [("No, click Delete.", 0), ("No, Export.", 0), ("Nice weather.", 1)])
 @pytest.mark.parametrize("by", ["grammar", "planner"])
 def test_rejected_speech_ends_only_the_waiting_action(live, words, sent, by):
     async def scenario(app):
@@ -894,6 +940,7 @@ def test_drive_releases_the_app_however_the_click_ends(live, how):
     app = live(scenario, mode="drive")
     order = [k for k, _ in app.sent if k in ("live.bindFrame", "live.restoreFocus")]
     assert order and order == ["live.bindFrame", "live.restoreFocus"] * (len(order) // 2)
+    assert all(d == {"restore": "no"} for d in app.of("live.restoreFocus"))  # never back to an earlier app
 
 
 @pytest.mark.parametrize("working", [True, False])

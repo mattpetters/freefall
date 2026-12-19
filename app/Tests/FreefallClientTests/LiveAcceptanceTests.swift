@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import FreefallClient
@@ -82,6 +83,18 @@ import Testing
         s.pump()
         try await until { errors.count == 2 }
         #expect(errors == ["superseded", nil])
+    }
+
+    /// A fast click only unpins. The app that a cancelled playback turn wanted to return to stays away.
+    @MainActor @Test(arguments: [(#"{"restore":"no"}"#, 0), ("{}", 1)])
+    func onlyATurnsOwnEndGoesBackToTheEarlierApp(data: String, returns: Int) throws {
+        let s = try session()
+        var activated = 0
+        s.activate = { _ in activated += 1; return true }
+        s.returnApp = NSRunningApplication.current
+        s.liveBrowser = try #require(Apps.frontmost)
+        for _ in 0..<2 { s.handle(try Envelope.decode(#"{"type":"live.restoreFocus","id":"e3","ts":0,"data":\#(data)}"#)) }
+        #expect(activated == returns && s.returnApp == nil)
     }
 
     /// Finding 7. The planner is thinking or the user is being asked, so no command is in flight.

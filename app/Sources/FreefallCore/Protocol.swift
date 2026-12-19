@@ -203,6 +203,7 @@ public final class DispatchFence: @unchecked Sendable {
 public struct AXQuery: Codable, Equatable, Sendable {
     public var query_id: String
     public var app: String?
+    public var elements: Bool?  // false: only the windows are wanted
 }
 
 /// One actionable element, frame in screenshot pixels of the latest frame.
