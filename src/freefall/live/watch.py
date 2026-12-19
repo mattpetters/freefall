@@ -50,7 +50,7 @@ def _re(pattern: str) -> re.Pattern[str]:
 _WATCH = _re(r"^(?:(?:tell me|let me know|mark it|notify me) when|watch for|(?P<listen>listen for)) (?P<what>.+)$")
 _END = _re(r"^(?:cancel (?:the )?watch|stop watch|stop (?:watching|listening)(?: (?:for|that|it)\b.*)?)(?:,? please)?$")
 # Perhaps a second step, which only the planner can do. Also takes "red and green": that is accepted.
-_MORE = _re(r"\b(?:and|then)\b|[.!?;:…]\s|\s[-–]\s|—|,(?! please$)")
+_MORE = _re(r"\b(?:and|then)\b|[.!?;:…]\s|\s[-–]\s|--|—|,(?! please$)")
 
 
 def read(text: str) -> Ask | None:
