@@ -554,7 +554,8 @@ def test_short_words_after_an_early_close(first, rest, outcomes):
 
 
 @pytest.mark.parametrize("rest", ["a little more", "a bit more", "a little bit more", "a lot more", "again",
-                                  "just a little", "quite a lot", "a few lines"])
+                                  "just a little", "quite a lot", "a few lines", "a couple more", "even more",
+                                  "a little more in the sidebar", "A little more?", "In the sidebar?"])
 def test_more_of_the_same_scroll_is_not_a_second_request(rest):
     async def go():
         w = World()
@@ -566,6 +567,47 @@ def test_more_of_the_same_scroll_is_not_a_second_request(rest):
         return w.ends()
 
     assert run(go()) == [("final", "Scroll down"), ("cancelled", "")]
+
+
+def test_a_courtesy_between_the_scroll_and_the_amount_adds_no_request():
+    async def go():
+        w = World()
+        for part in ("Scroll down", "please", "a little more"):
+            await w.say(part)
+            await w.quiet(400)
+        await w.quiet(800)
+        await w.settle()
+        return w.speech.outcomes
+
+    assert run(go()) == {"final": 1, "courtesy": 1, "qualifier": 1}
+
+
+@pytest.mark.parametrize("rest", ["and close the window", "then delete it", "undo that", "all the way to the bottom",
+                                  "What does it do?"])
+def test_something_new_after_a_scroll_still_reaches_the_planner(rest):
+    async def go():
+        w = World()
+        await w.say("Scroll down")
+        await w.quiet(400)
+        await w.say(rest)
+        await w.quiet(1200)
+        await w.settle()
+        return w.speech.outcomes["final"]
+
+    assert run(go()) == 2
+
+
+def test_a_stop_split_from_its_scroll_is_not_swallowed():
+    async def go():
+        w = World()
+        await w.say("scroll down")
+        await w.quiet(400)
+        await w.say("a lot stop")
+        await w.quiet(1200)
+        await w.settle()
+        return w.interrupts()
+
+    assert any(kind == "stop" for _, kind, _ in run(go()))
 
 
 def test_a_qualifier_is_kept_when_the_scroll_itself_was_not_accepted():
@@ -806,7 +848,9 @@ def test_phrase_rules():
     for t in ("Scroll… actually stop.", "scroll actually stop", "open settings, no, never mind", "scroll down. No stop!",
               "scroll down, wait stop", "Scroll down. Stop.", "Scroll down, stop.", "Scroll down stop",
               "Click Save, stop.", "scroll down please stop scrolling",
-              "Okay scroll down stop", "Scroll down a lot stop", "scroll down five lines stop"):
+              "Okay scroll down stop", "Scroll down a lot stop", "scroll down five lines stop",
+              "scroll down a lot more stop", "scroll down quite a lot stop", "scroll down just a little stop",
+              "scroll down a few more lines stop"):
         assert retracts(t), t
     for t in ("find a route with no stop", "Find a route, no stop.", "click no cancel", "scroll down wait stop",
               "Did it actually stop?", "book a non-stop",

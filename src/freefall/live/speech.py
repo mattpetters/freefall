@@ -28,7 +28,7 @@ from ..audio.stt import STT, RollingDecoder
 from ..audio.vad import EnergyVAD, VADEvent
 from .contracts import (MEDIA_RATE, AudioRef, Clock, ContractError, Header, IntentKind, Interruption, InterruptKind,
                         InterruptState, Loss, LossReason, Source, Span, SpeechState, SpeechUpdate)
-from .fast_commands import LEAD, request
+from .fast_commands import LEAD, NUMBERS, request
 
 NOISE = re.compile(r"^\W*$|^\s*[\[(].*[\])]\s*$")  # "", "...", "[BLANK_AUDIO]", "(music)"
 NOISE_S = 1.5  # this much sound without a word is noise, not a slow start
@@ -50,11 +50,17 @@ _COMPLETE = re.compile(
     rf"(?:please )?(?:(?:scroll|page) (?:up|down){_AMOUNT}|scroll (?:left|right){_AMOUNT}|zoom (?:in|out){_AMOUNT}"
     rf"|go (?:back|forward)|(?:next|previous) (?:tab|page)|pause|resume|mute|unmute"
     rf"|volume (?:up|down)|turn it (?:up|down){_AMOUNT})(?: please)?")
-# "Scroll down stop": no break, so only a whole command may come before the stop.
-_COMMAND_STOP = re.compile(rf"(?:{_COMPLETE.pattern}) {_STOP}")
-# More of the scroll before it ("scroll down" + "a little more"), in words the grammar may not know.
-_AMOUNTS = re.compile(r"(?:please )?(?:scroll|page) (?:up|down|left|right)"
-                      r"(?: (?:just|quite|some|much|more|again|slightly|further|please|bit|lines?|a (?:bit|lot|little|tiny|few)))+")
+_SCROLL = re.compile(r"(?:please )?(?:scroll|page) ")
+# A scroll with any amount and no place, which may come before a stop: "scroll down quite a lot stop".
+_SCROLL_BY = re.compile(r"(?:please )?(?:scroll|page) (?:up|down|left|right)(?: (?:a|bit|little|lot|tiny|few|couple|of|lines?"
+                        rf"|just|quite|some|much|even|more|again|slightly|further|please|\d+|{'|'.join(NUMBERS)}))*")
+# Words that start a request of their own. After an early close, deleting, closing or sending
+# keeps the words before it, but is still not just more of a scroll.
+_VERBS = {"circle", "mark", "point", "open", "launch", "click", "press", "type", "search", "find", "show", "go", "switch",
+          "select", "highlight", "play", "scroll", "zoom"}
+# "to" and "until" name an end point ("to the bottom"), which the scroll already sent will not reach.
+_NOT_MORE = _VERBS | {"close", "delete", "send", "quit", "save", "copy", "paste", "cut", "remove", "undo", "turn",
+                      "stop", "halt", "abort", "cancel", "to", "until", "till"}
 # A mark that ends in one of these nouns closes early: "circle the Save" may still grow into
 # "Save draft button". "tab", "menu", "bar" and "box" can grow too ("tab bar", "menu item").
 _MARK_NOUNS = {"button", "link", "field", "checkbox"}
@@ -90,13 +96,10 @@ def retracts(text: str) -> bool:
 
 
 def _command_then_stop(words: str) -> bool:
-    """"Okay scroll down a lot stop". A scroll with a place is left out: "... in the bus stop"."""
-    for gap in re.finditer(rf" (?={_STOP}$)", words):
-        head = words[:gap.start()]
-        r = request(head)
-        if _COMPLETE.fullmatch(LEAD.sub("", head)) or (r and r[0] is IntentKind.SCROLL and not r[1]):
-            return True
-    return False
+    """"Okay scroll down a lot stop": no break, so only a whole command may come before the stop.
+    A scroll with a place is left out: "... in the bus stop"."""
+    heads = (LEAD.sub("", words[:gap.start()]) for gap in re.finditer(rf" (?={_STOP}$)", words))
+    return any(_COMPLETE.fullmatch(h) or _SCROLL_BY.fullmatch(h) for h in heads)
 
 
 def unclear(text: str) -> bool:
@@ -108,11 +111,8 @@ def stands_alone(text: str) -> bool:
     """Speech right after an early close that starts a request of its own ("open mail"), unlike
     "to the bottom". Deleting, closing or sending is left out: those keep the words before them."""
     words = [w for w in _words(text).split(" ") if w not in {"please", "now", "and", "then", "ok", "okay"}]
-    if len(words) > 1 and (text.rstrip().endswith("?") or words[0] in {"what", "why", "how", "who", "does", "is", "are", "can"}):
-        return True
-    return complete_command(text) or (len(words) > 1 and words[0] in {
-        "circle", "mark", "point", "open", "launch", "click", "press", "type", "search", "find", "show", "go", "switch", "select",
-        "highlight", "play", "scroll", "zoom"})
+    question = {"what", "why", "how", "who", "does", "is", "are", "can"}
+    return complete_command(text) or (len(words) > 1 and words[0] in _VERBS | question)
 
 
 def complete_command(text: str) -> bool:
@@ -427,19 +427,19 @@ class LocalSpeechStream:
             if u.tail:
                 self._cancel(u, "tail")
                 return
-            if u.lead and _words(text) in {"please", "thanks", "thank you"}:
-                self._cancel(u, "courtesy")  # "scroll down... please" must not scroll twice
+            courtesy = bool(u.lead) and _words(text) in {"please", "thanks", "thank you"}
+            # "scroll down... a lot": the scroll was already asked for, so whatever only goes on
+            # about it sends no second one.
+            # ponytail: the amount or place said after the pause is lost. Sending only the
+            # difference needs the agent to know what the first scroll did.
+            more = (u.near and u.lead_id == self._asked and _SCROLL.match(_words(u.lead))
+                    and not (stands_alone(text) or _NOT_MORE & set(_words(text).split())))
+            if courtesy or more:
+                if u.lead_id == self._asked:
+                    self._asked = u.id  # so a third part still knows the request went out
+                self._cancel(u, "courtesy" if courtesy else "qualifier")
                 return
-            full = self._full(u, text)
-            if (u.near and u.lead_id == self._asked and full != text
-                    and (_is(IntentKind.SCROLL, full) or _AMOUNTS.fullmatch(_words(full)))):
-                # "scroll down... a lot": the scroll was already asked for, so do not send a second one.
-                # ponytail: the amount or place said after the pause is lost. Sending only the
-                # difference needs the agent to know what the first scroll did.
-                self._asked = u.id
-                self._cancel(u, "qualifier")
-                return
-            text = full
+            text = self._full(u, text)
             try:
                 ok = await self.directed(text)
             except Exception:
@@ -470,9 +470,11 @@ class LocalSpeechStream:
         """The whole sentence when u continues one that was closed early: "stop" + "the music"."""
         if not u.lead or not text or stands_alone(text):
             return text
-        # A mark keeps its full stop: if this is a new sentence, the planner can see that.
-        lead = u.lead if _is(IntentKind.MARK, u.lead) else u.lead.rstrip(" .,!…")
-        return f"{lead} {text}"
+        if not _is(IntentKind.MARK, u.lead):
+            return f"{u.lead.rstrip(' .,!…')} {text}"
+        # A question after a mark is its own request. Otherwise the mark keeps its full stop:
+        # if this is a new sentence, the planner can see that.
+        return text if text.rstrip().endswith("?") else f"{u.lead} {text}"
 
     def _stops(self, u: _Utterance, text: str) -> bool:
         if not text:
@@ -480,7 +482,7 @@ class LocalSpeechStream:
         if u.tail:  # nothing here can become a command, so any closing stop phrase counts
             return self._working(u) and _ENDS_IN_STOP.fullmatch(_words(text)) is not None
         return (retracts(text) or (is_stop(text) and (self._working(u) or bool(u.lead)))
-                or (bool(u.lead) and is_stop(self._full(u, text))))
+                or (bool(u.lead) and (is_stop(self._full(u, text)) or retracts(self._full(u, text)))))
 
     def _spoken_stop(self, u: _Utterance, quiet: bool) -> None:
         """Stop what came before u. What follows a quiet stop still counts, joined to it if needed."""
