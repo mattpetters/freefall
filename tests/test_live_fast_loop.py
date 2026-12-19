@@ -512,6 +512,34 @@ def test_a_settings_switch_leaves_a_delegated_task_and_its_note_alone(live, firs
     live(scenario, fast=first)
 
 
+def test_switching_off_releases_a_delegated_command_that_waits_for_silence(live):
+    async def scenario(app):
+        await delegate(app)
+        app.said = "[noise]"
+        app.hear(tone(0.3))
+        await app.until(lambda: app.backend.stream.paused)
+        waiting = asyncio.create_task(app.s.brain().raw(["click 140 110"]))
+        await app.until(lambda: app.of("computer.safety.started"))
+        await asyncio.sleep(0.2)
+        assert app.backend.stream.paused and not waiting.done() and not app.commands()
+        await app.tell("live.settings", rev=2, settings={"live_fast_commands": False})
+        assert await waiting == ["click 140 110 (ok)"] and not app.s.job.done()
+
+    command, = live(scenario).commands()
+    assert "live_generation" not in command  # as with the feature off
+
+
+def test_a_failed_command_stops_the_run_of_a_delegated_task(live):
+    """Why a delegated command waits longer for silence than a spoken one."""
+    async def scenario(app):
+        app.reply = lambda cmd: {"ok": False, "error": "paused"}
+        brain = app.s.brain()
+        await brain.raw(["click 140 110"])
+        assert brain.killswitch.stopped
+
+    live(scenario)
+
+
 def test_a_command_during_a_delegated_task_says_why_it_was_not_done(live):
     async def scenario(app):
         await delegate(app)
