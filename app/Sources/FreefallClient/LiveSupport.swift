@@ -78,6 +78,31 @@ public enum AXSearch {
         guard let a, let m = mapping else { return [] }
         return CaptureSource.maskRects(windows: ScreenCapturer.windowBounds(pid: a.processIdentifier), mapping: m)
     }
+
+    /// Run `read` and name the window of `a` that was in front all the while, so the brain
+    /// can refuse a click that waited while another window came forward. 0: nobody can say.
+    static func inFrontWindow<T>(of a: NSRunningApplication?, front: (pid_t) -> Int? = frontWindow, _ read: () -> T) -> (T, Int) {
+        let before = a.flatMap { front($0.processIdentifier) }
+        let out = read()
+        let after = a.flatMap { front($0.processIdentifier) }
+        return (out, before == after ? after ?? 0 : 0)
+    }
+
+    static func frontWindow(pid: pid_t) -> Int? {
+        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        return frontWindow(info as? [[String: Any]] ?? [], pid: pid)
+    }
+
+    /// The first normal window of `pid` that the user can see. Some apps keep an invisible one on top.
+    static func frontWindow(_ info: [[String: Any]], pid: pid_t) -> Int? {
+        for w in info {
+            guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  ((w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0 else { continue }
+            return (w[kCGWindowNumber as String] as? NSNumber)?.intValue
+        }
+        return nil
+    }
 }
 
 extension String {
