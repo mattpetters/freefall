@@ -215,6 +215,10 @@ class LocalTargetResolver:
         self._seen[snap.frame.header.seq] = snap
         self._prune()
 
+    def knows(self, frame_id: str) -> bool:
+        """Does it remember the elements of this frame?"""
+        return any(s.frame.header.id == frame_id and s.elements is not None for s in self._seen.values())
+
     def _prune(self) -> None:
         oldest = self.clock.now_us() - HISTORY_US
         self._seen = {n: s for n, s in sorted(self._seen.items())[-MAX_SNAPSHOTS:]

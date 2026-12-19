@@ -19,7 +19,7 @@ from __future__ import annotations
 import threading
 from bisect import insort
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from typing import Sequence
 
@@ -122,15 +122,18 @@ class Timeline:
                 return
             insort(self._frames, entry, key=lambda e: e.seq)
             self._bytes += entry.size
-            i = self._frames.index(entry)
-            for j in (i, i + 1):  # a late frame also changes what the next one is compared with
-                if j < len(self._frames):
-                    e = self._frames[j]
-                    e.changed = _difference(self._frames[j - 1], e) if j else (
-                        Box(x0=0.0, y0=0.0, x1=float(e.ref.width), y1=float(e.ref.height)),)
+            self._compare(entry)
             while len(self._frames) > self.max_frames or self._bytes > self.max_bytes:
                 self._forget(self._frames[0])
                 self.dropped[LossReason.CAPACITY] += 1
+
+    def revise(self, ref: FrameRef) -> None:
+        """Correct a kept frame whose metadata arrived after its picture."""
+        with self._lock:
+            entry = next((e for e in self._frames if e.seq == ref.header.seq), None)
+            if entry is not None and entry.ref != ref:
+                entry.ref = ref
+                self._compare(entry)
 
     def add(self, event: Evidence | Loss) -> None:
         if not isinstance(event, (Evidence, Loss)):
@@ -199,6 +202,48 @@ class Timeline:
                 return no(Reason.LOW_CONFIDENCE, len(possible))
             return self._answer(min(sure, key=lambda r: min(self._distance(e, us) for e in r)), us, tolerance_us)
 
+    def shown(self, us: int, error_us: int, every_us: int = 250_000) -> Evidence | Abstention:
+        """Which picture was on screen at `us`, give or take `error_us`, or why that is not known.
+
+        `at` needs a sighting close to the time. This also answers between two different pictures,
+        because the app sends a change within `every_us` (4 frames a second) and an unchanged
+        screen every second. So the last picture before the time was still there if no other one
+        came until `every_us` after it. `source_ids` names every frame that showed that picture.
+        """
+        # ponytail: 4 frames a second is the app's setting, not a promise. If the app can be slower,
+        # it must report its rate, or a change that came late is dated too late here.
+        for v in (us, error_us, every_us):
+            if type(v) is not int or not 0 <= v <= MAX_INT:
+                raise ContractError("time is out of range")
+
+        def no(reason: Reason, candidates: int = 0) -> Abstention:
+            return Abstention(reason=reason, candidates=candidates)
+
+        with self._lock:
+            now = self._prune()
+            lo, until = us - error_us, us + error_us + every_us
+            if us < now - self.horizon_us or max(0, lo) <= self._gone_us:
+                return no(Reason.EXPIRED)
+            if until > now:
+                return no(Reason.LOW_CONFIDENCE)  # a change may still be on its way
+            runs = self._runs()
+            before = [i for i, r in enumerate(runs) if r[0].start + r[0].error <= lo]
+            if not before:
+                return no(Reason.MISSING)
+            run, rest = runs[before[-1]], runs[before[-1] + 1:]
+            last = run[-1]
+            rivals = [r[0] for r in rest if r[0].start - r[0].error <= until]
+            if any(_difference(last, e) for e in rivals):
+                return no(self._conflict([last, *rivals]), 1 + len(rivals))
+            if last.start - last.error <= until:  # nothing may be missing from there to the next sighting
+                after = rest[0][0] if rest else None
+                if (rivals or (after.start if after else now) - last.end > self.max_hold_us
+                        or after and after.seq != last.seq + 1
+                        or any(x.source is Source.SCREEN and x.span.start_us <= until and x.span.end_us >= last.end
+                               for x in self._losses)):
+                    return no(Reason.GAP)
+            return replace(self._answer(run, us, error_us), confidence=HELD, source_ids=tuple(e.ref.header.id for e in run[-64:]))
+
     def frame(self, frame_id: str) -> tuple[FrameRef, bytes] | Abstention:
         """The original frame's reference with its kept thumbnail (JPEG)."""
         with self._lock:
@@ -236,6 +281,14 @@ class Timeline:
     def _own(self, session: str) -> None:
         if session != self.session:
             raise ContractError("event belongs to another session")
+
+    def _compare(self, entry: _Entry) -> None:
+        i = self._frames.index(entry)
+        for j in (i, i + 1):  # a late frame also changes what the next one is compared with
+            if j < len(self._frames):
+                e = self._frames[j]
+                e.changed = _difference(self._frames[j - 1], e) if j else (
+                    Box(x0=0.0, y0=0.0, x1=float(e.ref.width), y1=float(e.ref.height)),)
 
     def _load(self, ref: FrameRef, jpeg: bytes) -> _Entry | None:
         if ref.width * ref.height > MAX_PIXELS:
