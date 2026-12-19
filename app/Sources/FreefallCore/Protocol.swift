@@ -203,6 +203,7 @@ public final class DispatchFence: @unchecked Sendable {
 public struct AXQuery: Codable, Equatable, Sendable {
     public var query_id: String
     public var app: String?
+    public var elements: Bool?  // false: only the windows are wanted
 }
 
 /// One actionable element, frame in screenshot pixels of the latest frame.
@@ -246,12 +247,16 @@ public struct AXResult: Codable, Equatable, Sendable {
     public var windows: [[Int]]?
     /// [width, height] of the frame these pixel coordinates belong to.
     public var frame: [Int]?
-    public init(queryID: String, app: String?, elements: [AXElementInfo], windows: [[Int]]? = nil, frame: [Int]? = nil) {
+    /// The number of the app's front window. 0: it has none, or it changed during the read.
+    public var window_id: Int?
+    public init(queryID: String, app: String?, elements: [AXElementInfo], windows: [[Int]]? = nil, frame: [Int]? = nil,
+                windowID: Int? = nil) {
         query_id = queryID
         self.app = app
         self.elements = elements
         self.windows = windows
         self.frame = frame
+        window_id = windowID
     }
 }
 
@@ -265,13 +270,16 @@ public struct AXElements: Codable, Equatable, Sendable {
     public var elements: [AXElementInfo]?
     public var truncated: Bool?
     public var unchanged: Bool?
-    public init(table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil, unchanged: Bool? = nil) {
+    public var window_id: Int?  // as in AXResult
+    public init(table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil, unchanged: Bool? = nil,
+                windowID: Int? = nil) {
         self.table = table
         frame_seq = frameSeq
         self.frame = frame
         self.elements = elements
         self.truncated = truncated
         self.unchanged = unchanged
+        window_id = windowID
     }
 }
 

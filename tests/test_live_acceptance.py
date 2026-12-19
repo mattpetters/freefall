@@ -275,7 +275,6 @@ def test_a_second_command_after_a_negation_can_be_lost(live):
 
 
 # ------------------------------------------------------------------ open findings
-@finding(1, "the window is never identified, so a click follows into another window of the same app")
 def test_a_click_does_not_move_to_another_window(live):
     async def during(app):
         answer = app.answer
@@ -292,7 +291,6 @@ def test_a_click_does_not_move_to_another_window(live):
     assert not live(while_confirming("click Save", during)).commands()
 
 
-@finding(2, "a correction that the addressee check rejects lets the old click go on")
 @pytest.mark.parametrize("words", ["No, click Delete.", "Don't click Save."])
 def test_a_rejected_correction_still_holds_the_click(live, words):
     async def during(app):
@@ -330,7 +328,6 @@ def test_one_sentence_with_a_pause_scrolls_once(live, rest):
     assert len(live(scenario).commands()) == 1
 
 
-@finding(6, "after a lost acknowledgement the planner may send the same click again")
 def test_the_planner_does_not_repeat_an_unconfirmed_click(live):
     async def scenario(app):
         real = app.s.request
@@ -344,7 +341,6 @@ def test_the_planner_does_not_repeat_an_unconfirmed_click(live):
     assert len(live(scenario).commands()) == 1
 
 
-@finding(8, "Drive pins the app in front for a click and never releases it")
 def test_drive_releases_the_app_after_a_click(live):
     app = live(lambda app: app.say("click Save"), mode="drive")
     if app.lines() != ["click 140 110"] or not app.of("live.bindFrame"):

@@ -225,6 +225,17 @@ microphone -> LocalSpeechStream -> FastCommandParser -> LocalTargetResolver -> T
   up to three times, because it sent nothing.
 - A request belongs to the app that was in front when the user began to speak. If another
   app comes to the front before the send, the request is refused for good.
+- A click also belongs to one window of that app. `ax.result` and `ax.elements` carry `window_id`, the
+  number of the front window. 0 means that the app cannot say, for example because it changed during
+  the read. An older app sends no `window_id`. Then the front rectangle in `windows` stands for the window,
+  unless two windows have the same one. If the window is unknown, the user is told and nothing is sent.
+  The last step before the send, after the bind, asks the app for its windows again (`ax.query` with
+  `"elements": false`; an older app answers in full). A change after that answer is not noticed.
+- Speech that the addressee check rejects never starts anything. If it sounds like a correction while an
+  action waits or is on its way, it ends that action and advances the generation.
+- If the app does not confirm a planner action, the planner's turn ends. It does not try again.
+- In Drive, a fast command sends `live.restoreFocus` after its `live.bindFrame`, however it ends. With
+  `"restore": "no"` the app only unpins and does not return to an earlier app. An older app ignores that field.
 - If several elements match, Freefall asks. If none does, the planner gets the request.
   Once a target was found and then lost, Freefall says so and does nothing.
 - A tool call from a planner reply that comes after a stop, takeover or correction is refused.

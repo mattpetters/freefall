@@ -137,6 +137,7 @@ class Ticket:
         self.speech, self.intent, self.proposal = speech, intent, proposal
         self.reason: c.Reason | None = None  # why it was refused
         self.sent_t = 0.0
+        self.bound = False  # the app was asked to pin its front application for this
 
     async def prepare(self) -> None:
         """What has to be asked again. This may wait, so it decides nothing except a refusal."""
@@ -148,8 +149,14 @@ class Ticket:
         if self.reason is None and s.mode == "drive" and "live.bindFrame" in s.capabilities and self.intent.kind is not c.IntentKind.MARK:
             key = "bind_" + uuid.uuid4().hex
             newest = s.ring.newest()
+            self.bound = True  # before the answer, which may come after a cancel
             reply = await s.request(key, "live.bindFrame", 1, query_id=key, seq=str(newest.seq if newest else 0))
             if (reply or {}).get("status") != "ready":
+                self.reason = c.Reason.TARGET_CHANGED
+        if self.reason is None and self.proposal and self.intent.kind is not c.IntentKind.MARK and "ax.query" in s.capabilities:
+            # Last, and from the app: the proposal may rest on a picture from before another window came forward.
+            # `refusal` compares the answer.
+            if await s.ax_query(elements=False) is None:
                 self.reason = c.Reason.TARGET_CHANGED
 
     async def _refind(self) -> c.Reason | None:
@@ -174,7 +181,8 @@ class Ticket:
                 self.reason = c.Reason.PAUSED
             elif self.intent:
                 state = c.DispatchState(session=s.id, generation=stream.generation, now_us=self.agent.clock.now_us(),
-                                        paused=False, newest=s.newest_ref())
+                                        paused=False, newest=s.newest_ref(),
+                                        window_id=s.window_id if self.proposal else None)
                 no = c.check_dispatch(self.speech, self.intent, self.proposal, state, max_frame_lag_us=FRAME_LAG_US)
                 if no is None and (state.newest is None  # an untargeted scroll also needs a live screen
                                    or state.now_us - state.newest.header.span.end_us > c.MAX_FRAME_AGE_US):
@@ -401,6 +409,7 @@ class LiveAgent:
             (self.watchers if on else self.tasks).add(self.delegate)
         if on:
             self.fast = True
+            self.backend.on_retract = self._retract
             self.hearing = asyncio.create_task(self._listen(self.backend.start_stream(self.clock, self.s.id, self._busy)))
             await self._publish()
             return
@@ -499,6 +508,23 @@ class LiveAgent:
                 await self._publish()
                 await self._request(ev)
 
+    def _retract(self) -> None:
+        """Speech that was not accepted as a request sounds like a correction. It ends the action
+        that waits or is on its way, as an accepted one would, and starts nothing."""
+        if not (self.fast and self.act_lock.locked()):
+            return
+        stream = self.backend.stream
+        stream.set_generation(stream.generation + 1)  # the app refuses a command already on its way
+        self.backend.cancel_turn()
+        self.cancel_tools()
+        self.metrics.interrupts += 1
+        self.s.trace(TraceKind.CANCEL, source=c.Source.SPEECH, reason=c.Reason.CORRECTION, generation=stream.generation)
+        self._watch(self._say_retracted())
+
+    async def _say_retracted(self) -> None:
+        await self._publish()
+        await self._notice("I stopped. Check the screen, then ask again.")
+
     def _watch(self, work) -> asyncio.Task:
         t = asyncio.create_task(work)
         self.watchers.add(t)
@@ -508,7 +534,8 @@ class LiveAgent:
     async def _look_around(self) -> None:
         """Remember what is on screen while the user speaks: "click that Save button" is about
         those moments. With a target app the element tables arrive by themselves."""
-        if "ax.elements" in self.s.capabilities and self.s.target_app:
+        table = self.s.elements.latest
+        if "ax.elements" in self.s.capabilities and self.s.target_app and not (table and table.window_id is None):
             return
         seen = None
         while self.fast and self.backend.stream.paused:
@@ -522,11 +549,11 @@ class LiveAgent:
 
     def saw_elements(self, table) -> None:
         """A new element table, read for the frame it names."""
-        if not self.fast or table is None:
+        if not self.fast or table is None or table.window_id is None:  # an older client: _look_around asks
             return
         frame = next((f for f in self.s.ring.latest(8) if f.seq == table.frame_seq), None)
         if frame is not None:
-            self.targets.observe(Snapshot.of_table(self.s.frame_ref(frame), None, table))
+            self.targets.observe(Snapshot.of_table(self.s.frame_ref(frame), table.window_id, table))
 
     async def _notice(self, text: str) -> None:
         await self.s.emit("live.transcript", role="agent", text=text, final=True)
@@ -598,6 +625,10 @@ class LiveAgent:
                             await self._notice(f"I see {n} matches for that. Which one do you mean?")
                             return
                         break
+                    if kind is not c.IntentKind.MARK and not proposal.window_id:
+                        await self._notice("I can't tell which window that is in, so nothing was sent. "
+                                           "Move that window or close the other one, then ask again.")
+                        return
                     found = True
                 ticket = self.sending = Ticket(self, speech.generation, speech, intent, proposal)
                 if kind is c.IntentKind.MARK:
@@ -658,7 +689,14 @@ class LiveAgent:
             line = f"scroll {x} {y} {intent.dx * SCROLL_PX_PER_LINE} {intent.dy * SCROLL_PX_PER_LINE}"
         else:
             line = f"click {x} {y}"
-        out = await s.live_act([line], guard=ticket)
+        try:
+            out = await s.live_act([line], guard=ticket)
+        finally:  # also when refused, cancelled or failed
+            # A planner turn that opened or bound an app still needs its pin, and releases it when it ends.
+            if ticket.bound and not (self.expected_app and self.backend.working()):
+                self.expected_app = ""
+                # Only unpin. A cancelled turn may have left an app to return to, which is not this click's business.
+                await s.emit("live.restoreFocus", restore="no")
         status = out[-1] if out else "no result"
         if not status.endswith((" (ok)", " (ok, simulated)", " (ok, simulated, would ask user)")):
             if ticket.reason is None:
@@ -1136,6 +1174,9 @@ class LiveAgent:
                 self.last_act_t = self.s.clock.now()
                 if visual:
                     self.refs.clear()
+                if self.fast and self.s.unsettled:  # it may have happened, so this turn ends here
+                    return {"ok": False, "done": done, "terminal": True,
+                            "error": "The app did not confirm that. Check the screen before you ask again."}
                 if not out or status.startswith(("busy:", "denied:")) or not status.endswith(
                     (" (ok)", " (ok, simulated)", " (ok, simulated, would ask user)")
                 ):

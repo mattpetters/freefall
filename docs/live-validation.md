@@ -11,28 +11,29 @@ measured run.
 ## Recommendation
 
 **Keep fast commands off by default. Do not accept I1 yet.** Findings 1 to 6 are failures of the
-safety rule (wrong, stopped or repeated input) in offline tests. Speed was not measured.
+safety rule (wrong, stopped or repeated input) in offline tests. Findings 1, 2 and 6 are fixed since
+then, and so is 8. Speed was not measured.
 
 ## Open findings
 
-Each one has a test that fails today: `tests/test_live_acceptance.py` (strict `xfail`) or, for 7,
+Each one that is not marked as fixed has a test that fails today: `tests/test_live_acceptance.py` (strict `xfail`) or, for 7,
 `app/Tests/FreefallClientTests/LiveAcceptanceTests.swift` (known issue). A fix turns the test red
 until its marker is removed. Evidence is from fakes unless the row says otherwise.
 
 | # | What happens | Cause | Owner |
 |---|---|---|---|
-| 1 | "Click Save" is spoken, then another window of the same app comes to the front while the click waits. The click goes to Save in the new window, without a word | `Session.look` always gives `window_id=None`, so the window checks in `check_dispatch` and `refind` compare nothing | I |
-| 2 | A click waits (risk check or confirmation). The user says "No, click Delete" or "Don't click Save". If the addressee check rejects it, the old click runs | rejected speech only ends the pause. In the BP-2 baseline the real check gave "No, click Saddle." 0.40, under the 0.70 limit | C, I |
+| 1 | **Fixed (BP-13).** "Click Save" was spoken, then another window of the same app came to the front while the click waited. The click went to Save in the new window, without a word | `Session.look` always gave `window_id=None`. Now the app sends the number of its front window. For an older app the brain compares the window rectangles. The brain asks once more right before the send. If the window changed by then, or nobody can name it, nothing is sent and the user is told. Left: a change after that last answer, while the command travels and the pointer flies, is not noticed, and an older app cannot show a change between two windows that take turns in one place, such as tabs | I |
+| 2 | **Fixed (BP-13).** A click waited (risk check or confirmation). The user said "No, click Delete" or "Don't click Save". If the addressee check rejected it, the old click ran | rejected speech only ended the pause. Now rejected speech that sounds like a correction (`corrects` in `live/local.py`) ends the waiting action and starts nothing. It is a set of patterns that leans towards stopping, so some other speech also stops the action, and unusual wordings can be missed. It does not apply while the planner only thinks | C, I |
 | 3 | "Click No thanks" clicks "No" when only "No" is listed | `readings()` drops the polite ending if the full label is missing | E |
 | 4 | "Scroll down, stop.", "Click Save, stop." or "Stop the task." does not end a delegated task. The planner gets the sentence instead | `retracts()` does not accept a comma before "stop", and `is_stop` does not know "the task" | C |
 | 5 | "Scroll down ... a lot" with a pause of about 0.4 s scrolls twice | a scroll closes after 300 ms, and the rest then becomes a second whole command | C |
-| 6 | The app does not confirm a click of the planner. The planner may click again in the same turn | `tool_act` refuses once (`reconcile`), which also forgets the open action | I |
+| 6 | **Fixed (BP-13).** The app did not confirm a click of the planner. The planner could click again in the same turn | `tool_act` refused once (`reconcile`), which also forgot the open action. Now a lost acknowledgement ends the planner's turn, and the user is told to check the screen | I |
 | 7 | The user takes the mouse while the planner thinks or a confirmation is open. The brain is not told, so the later action still runs | the app reports a takeover only while a command is in flight (`agentBusy`) | I, H |
-| 8 | After a fast click in Drive the app keeps that application pinned | `live.bindFrame` pins it and the fast path never sends `live.restoreFocus`. From the Swift source: later commands without their own bind, such as a delegated task in another app, get `focus_changed`. That effect was read, not run | I |
+| 8 | **Fixed (BP-13).** After a fast click in Drive the app kept that application pinned | `live.bindFrame` pinned it and the fast path never sent `live.restoreFocus`. Now it does, however the click ends, unless a running planner turn needs the pin. It only unpins, and does not return to an earlier app. Checked with fakes, not in Drive | I |
 | 9 | A mark or click waits for 800 ms of silence before anything starts | only scroll-like commands get the 300 ms wait. The target for marks (median under 500 ms) cannot be met | C, coordinator |
 | 10 | With `log_sessions` on, `<runs_dir>/<session>.jsonl` keeps the text of a delegated task. The Live trace itself is clean | older session log, documented as private | I |
 
-BP-12 takes findings 3, 4, 5 and 9. BP-13 takes 1, 2, 6 and 8. Nobody has 7 and 10 yet.
+BP-12 takes findings 3, 4, 5 and 9. BP-13 fixed 1, 2, 6 and 8. Nobody has 7 and 10 yet.
 
 Three behaviors are safe but easy to misunderstand. Each has a passing test.
 

@@ -313,12 +313,14 @@ public final class ClientSession {
         let t0 = Date()
         axWork.async { [weak self] in
             let app = AXSearch.app(target: target, bound: bound)
-            let (name, els) = AXSearch.elements(of: app, mapping: mapping)
+            let ((name, els), window) = AXSearch.inFrontWindow(of: app) {
+                q.elements == false ? (app?.localizedName, []) : AXSearch.elements(of: app, mapping: mapping)
+            }
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
-                                                          frame: mapping.map { [$0.shotW, $0.shotH] }))
+                                                          frame: mapping.map { [$0.shotW, $0.shotH] }, windowID: window))
                 self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
             }
         }
@@ -367,14 +369,14 @@ public final class ClientSession {
         axWork.async { [weak self] in
             let t0 = Date()
             let app = AXSearch.app(target: target, bound: bound)
-            let (entries, truncated) = ElementReader.table(of: app, mapping: mapping)
+            let ((entries, truncated), window) = AXSearch.inFrontWindow(of: app) { ElementReader.table(of: app, mapping: mapping) }
             let ms = Date().timeIntervalSince(t0) * 1000
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.readingElements = false
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
-                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated)
+                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated, window: window)
                 if let next = self.pendingElements {
                     self.pendingElements = nil
                     self.refreshElements(seq: next.seq, mapping: next.mapping)
@@ -383,17 +385,18 @@ public final class ClientSession {
         }
     }
 
-    func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
+    func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool, window: Int) {
         guard connection.isOpen else { return }
         let size = [mapping.shotW, mapping.shotH]
         if let last = lastTable, last.size == size, ElementOrdering.sameTable(last.entries, entries) {
-            send(EventType.axElements, AXElements(table: last.id, frameSeq: seq, frame: size, elements: nil, unchanged: true))
+            send(EventType.axElements, AXElements(table: last.id, frameSeq: seq, frame: size, elements: nil, unchanged: true,
+                                                  windowID: window))
             return
         }
         let id = tables.add(entries)
         lastTable = (id, entries, size)
         send(EventType.axElements, AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
-                                              truncated: truncated ? true : nil))
+                                              truncated: truncated ? true : nil, windowID: window))
     }
 
     /// The frontmost app name the brain may see (it goes into the planner's
@@ -429,8 +432,9 @@ public final class ClientSession {
     private let inputFocus = InputFocus()
     private var frameOwners: [UInt32: NSRunningApplication] = [:]
     private var expectedApp: NSRunningApplication?
-    private var returnApp: NSRunningApplication?
-    private var liveBrowser: NSRunningApplication?
+    var returnApp: NSRunningApplication?
+    var liveBrowser: NSRunningApplication?
+    var activate: (NSRunningApplication) -> Bool = { $0.activate(options: []) }
 
     private var launching: Task<Void, Never>?
 
@@ -517,13 +521,15 @@ public final class ClientSession {
         }
     }
 
-    private func restoreLiveFocus() {
+    /// Release the pinned app. Unless `goBack` is false, also return to the app that was in front
+    /// before a Live turn opened another one. Either way that app is forgotten.
+    private func restoreLiveFocus(goBack: Bool = true) {
         launching?.cancel()
         expectedApp = nil
         defer { returnApp = nil; liveBrowser = nil }
-        guard let previous = returnApp, !previous.isTerminated, let browser = liveBrowser,
+        guard goBack, let previous = returnApp, !previous.isTerminated, let browser = liveBrowser,
               Apps.frontmost == browser else { return }
-        if previous.activate(options: []) {
+        if activate(previous) {
             events.log("Live restored \(previous.localizedName ?? "?")")
         }
     }
@@ -619,7 +625,7 @@ public final class ClientSession {
                 openLiveApp(name, query: query, restore: request["restore"] == "yes")
             }
         case "live.restoreFocus":
-            restoreLiveFocus()
+            restoreLiveFocus(goBack: (try? env.payload([String: String].self))?["restore"] != "no")
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
@@ -717,10 +723,10 @@ public final class ClientSession {
             let g = m.toGlobal(Double(pt.x), Double(pt.y))
             target = CGPoint(x: g.x, y: g.y)
         }
+        let pinned = expectedApp  // now: the brain may release the pin while the Drop flies
         let run = { [weak self] in
             guard let self, self.fence.ticket == ticket else { return }
             let guardInput = self.live != nil && backend.mode != .dryRun
-            let pinned = self.expectedApp
             self.started = cmd.cmd_id
             self.work.async {
                 let out: ExecOutcome
