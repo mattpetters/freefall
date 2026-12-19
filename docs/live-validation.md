@@ -117,6 +117,18 @@ counts, show that a direct scroll moves FixtureApp's list (`scripts/live_eval/RE
 Thresholds, fixed before measuring: those of the I1 gate. Zero vetoes. Marks: median under 500 ms and p95 under
 1 s from the last voiced sample. "On" must have a better median than "off" and no fewer correct trials.
 
+## Screen history (checkpoint I2), not measured
+
+`tests/test_live_memory.py` covers it offline, with real media headers and a client clock of its own. The gate asks for
+27 of 30 correct answers about a past moment, zero wrong clicks, and a question when the moment is unknown. That run
+has not been done. It needs the `transient` family with `live_fast_commands` and `live_timeline` on in one arm, and:
+
+- the real delay from the screen change to the frame's stamp, and from the sound to the chunk's stamp
+- the real capture rate under load (`Timeline.shown` relies on 250 ms between a change and its frame)
+- speech-to-text that hears a lone "Mark."
+- a planner model that reads a picture of at most 640 pixels on its long side
+- how often a normal, busy screen leads to a question instead of an answer
+
 ## Not verified
 
 Real speech and punctuation, real speed, the microphone and echo, playback from speakers, Drive, OCR (none exists),
