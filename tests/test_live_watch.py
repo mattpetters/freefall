@@ -368,13 +368,25 @@ def test_sentences_about_other_work_reach_the_planner(play, settings, words):
         assert len(app.asked) == 1 and set(app.notices()) == {"Planned."}
 
 
-def test_a_running_request_can_be_ended_in_other_words(play):
+@pytest.mark.parametrize("words", ["Stop looking for the light.", "Stop watching for the light to turn red.",
+                                   "Stop watching the light.", "Stop looking.", "Cancel the watch."])
+def test_a_running_request_can_be_ended_in_other_words(play, words):
     async def scenario(app):
         await app.say(LIGHT)
-        await app.say("Stop looking for the light.")
+        await app.say(words)
         assert app.notices()[-1] == "I stopped watching." and app.s.watch.ask is None
 
     assert not play(scenario).asked
+
+
+@pytest.mark.parametrize("words", ["Stop looking for the Save button.", "Stop listening to the music."])
+def test_to_stop_looking_for_something_else_leaves_the_request(play, words):
+    async def scenario(app):
+        await app.say(LIGHT)
+        await app.say(words)
+        assert app.s.watch.ask and app.s.watch.obs and "I stopped watching." not in app.notices()
+
+    assert len(play(scenario).asked) == 1
 
 
 def test_switched_off_the_request_goes_to_the_planner_as_before(play):
@@ -633,6 +645,14 @@ def test_the_trace_names_the_route_and_holds_no_words(play):
     ("tell me when the song stops playing", "the song is not playing"),
     ("tell me when you hear a bell", "a bell can be heard"),
     ("tell me when the spinner disappears", "the spinner is not visible"),
+    ("Tell me when the lower light turns red.", "the lower light is red"),
+    ("tell me when the higher bar finishes", "the higher bar has finished"),
+    ("tell me when the smaller window closes", "the smaller window is closed"),
+    ("tell me when the darker button appears", "the darker button is visible"),
+    ("tell me when the page says Better luck next time", "the page says Better luck next time"),
+    ("Mark it when you see the lower third", "the lower third is visible"),
+    ("tell me when my download finishes", "my download has finished"),
+    ("tell me when the closed sign appears", "the closed sign is visible"),
 ])
 def test_requests_become_one_statement(text, what):
     assert (read(text).kind, read(text).what) == ("watch", what)
@@ -642,9 +662,24 @@ def test_requests_become_one_statement(text, what):
                                   "did you click Save just now", "tell me about the light", "Mark.",
                                   "click Save when the light turns red", "What did you click just now?",
                                   "What did you do a few seconds ago?", "how do I undo what you did just now",
-                                  "why did that fail just now"])
+                                  "why did that fail just now", "What was your last action just now?",
+                                  "Did your click work just now?", "Did the click you made work just now?",
+                                  "What did Freefall do just now?", "Was my file saved a few seconds ago?",
+                                  "Tell me when your task is done", "let me know when I should leave",
+                                  "tell me when the meeting is", "tell me when the song was released",
+                                  "tell me when the war ended", "Which files were changed recently?"])
 def test_other_words_are_left_alone(text):
     assert read(text) is None
+
+
+def test_the_user_can_ask_what_was_seen():
+    assert read("did you see it").kind == read("Did you hear that just now?").kind == "past"
+    assert read("What changed just now?").kind == "unfit"
+
+
+@pytest.mark.parametrize("words", ["gets louder", "is brighter", "gets a little louder", "sounds better"])
+def test_a_comparison_is_not_one_look(words):
+    assert read(f"tell me when the music {words}").kind == "unfit"
 
 
 def test_a_question_is_only_about_its_own_statement():
