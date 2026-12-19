@@ -39,7 +39,7 @@ OFF = ("off", "")
 @dataclass(frozen=True)
 class Ask:
     kind: str  # "watch", "past", "end", or "unfit": no yes/no question can be made of it
-    what: str = ""  # watch: the statement. past: the words after "did" or "was"
+    what: str = ""  # watch: the statement. past: the words after "did" or "was". end: empty for "stop watching"
     lately: bool = False  # past: it names the last seconds, so only the observer could know
 
 
@@ -58,13 +58,16 @@ _LATELY = (r"(?:just now|recently|(?:a )?(?:few |couple of |couple |\w+ )?(?:sec
            r"|(?:in|during|over) the (?:last|past) (?:few |couple of |\w+ )?(?:seconds?|moments?))")
 _LATELY_LAST, _LATELY_FIRST = _re(rf"[\s,]+{_LATELY}$"), _re(rf"^{_LATELY}[\s,]+")
 _YES_NO = _re(r"^(?:was|were|did|has|have) (?P<what>.+)$")
-_OPEN = _re(r"^(?:what|which|who|where|how|why|when)\b")
+# About what was seen or heard. "Why ...", and whatever Freefall or the user did, is for the planner.
+_OPEN = _re(r"^(?:what|which|who|where|when|how (?:many|much|long|often))\b(?!.*\b(?:i|you|we)\b)")
 _THAT = _re(r"^(?:(?:it|that)(?: happen(?:ed)?)?|you (?:see|hear|seen|heard|notice) (?:it|that))$")
 
 # One look shows one second. It shows no change, count, order or duration, and several conditions
 # or a second step are not one question.
 _UNFIT = _re(r"[;:!?]|, |\b(?:and|or|then|but|if|unless|while|until|after|before|again|twice|times|every|each|another"
-             r"|seconds?|minutes?|hours?|more|less|longer|faster|slower|different|moving|blinking|flashing|scrolling"
+             r"|seconds?|minutes?|hours?|different|than|more|less|fewer|better|worse|louder|quieter|softer|bigger|larger|smaller"
+             r"|brighter|darker|lighter|higher|lower|longer|shorter|taller|wider|narrower|faster|slower|closer|nearer"
+             r"|stronger|weaker|warmer|hotter|cooler|colder|moving|blinking|flashing|scrolling"
              r"|i|me|you|your)\b")
 _VAGUE = _re(r"^(?:it|this|that|they|these|those|he|she|something|anything|everything|nothing|what|to)\b")
 _SOUND = r"(?:music|song|sound|audio|noise|beat|beep|click|tone|tune|track)"
@@ -124,7 +127,7 @@ def read(text: str) -> Ask | None:
     heard = " ".join(text.translate(QUOTES).replace('"', " ").split())
     said = TRAIL.sub("", LEAD.sub("", heard))
     if _END.match(said):
-        return Ask("end")
+        return Ask("end", "" if re.search(r"\bwatch(?:ing)?$", said, re.I) else said)
     if m := _WATCH.match(said) or _WATCH_LAST.match(said):
         what = re.sub(r"\bthere's\b", "there is", m["what"], flags=re.I)
         if re.match(r"you(?:'| (?!see |notice |hear ))", what, re.I):
@@ -317,6 +320,8 @@ class Watch:
         ask, agent = read(speech.text), self.s.live
         if ask is None or not speech.complete:
             return False
+        if ask.kind == "end" and ask.what and self.ask is None:
+            return False  # "stop looking for the Save button": nothing is watched, so it is about something else
         if ask.kind == "end":
             had = self.ask is not None
             self.drop()

@@ -235,7 +235,7 @@ def test_after_a_different_question_old_answers_do_not_count(play):
 
 
 @pytest.mark.parametrize("words", ["Tell me when it changes.", "Tell me when the light turns red and click Save.",
-                                   "Tell me when the light blinks three times.", "Let me know when to leave."])
+                                   "Tell me when the light blinks three times.", "Tell me when the music gets louder.", "Let me know when to leave."])
 def test_what_is_not_a_yes_or_no_question_is_refused_aloud(play, words):
     app = play(lambda app: app.say(words))
     assert app.notices()[-1].startswith("I can't watch for that.")
@@ -357,6 +357,24 @@ def test_app_audio_alone_reports_the_next_sound(play):
 def test_app_audio_alone_cannot_see(play):
     app = play(lambda app: app.say(LIGHT), HEAR)
     assert len(app.asked) == 1 and not app.model.windows
+
+
+@pytest.mark.parametrize("settings", [ALL, HEAR])
+@pytest.mark.parametrize("words", ["Stop looking for the Save button.", "Stop listening.", "What did you click just now?"])
+def test_sentences_about_other_work_reach_the_planner(play, settings, words):
+    """The same as with both settings off, while nothing is watched."""
+    for on in (settings, {"live_fast_commands": True, "live_timeline": True}):
+        app = play(lambda app: app.say(words), on)
+        assert len(app.asked) == 1 and set(app.notices()) == {"Planned."}
+
+
+def test_a_running_request_can_be_ended_in_other_words(play):
+    async def scenario(app):
+        await app.say(LIGHT)
+        await app.say("Stop looking for the light.")
+        assert app.notices()[-1] == "I stopped watching." and app.s.watch.ask is None
+
+    assert not play(scenario).asked
 
 
 def test_switched_off_the_request_goes_to_the_planner_as_before(play):
@@ -622,7 +640,9 @@ def test_requests_become_one_statement(text, what):
 
 @pytest.mark.parametrize("text", ["click Save", "mark Save", "is the light red", "tell me when you're done",
                                   "did you click Save just now", "tell me about the light", "Mark.",
-                                  "click Save when the light turns red"])
+                                  "click Save when the light turns red", "What did you click just now?",
+                                  "What did you do a few seconds ago?", "how do I undo what you did just now",
+                                  "why did that fail just now"])
 def test_other_words_are_left_alone(text):
     assert read(text) is None
 
