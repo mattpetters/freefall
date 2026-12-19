@@ -258,8 +258,8 @@ def test_private_text_stays_out_of_the_trace_and_the_logs(live, tmp_path, capfd)
 
 def test_other_experiments_stay_off_when_they_are_requested(live):
     async def scenario(app):
-        names = ("live_timeline", "live_playback", "live_observer")
-        await app.tell("live.settings", rev=2, settings=dict.fromkeys(("live_fast_commands", *names), True))
+        names = ("live_playback", "live_observer")
+        await app.tell("live.settings", rev=2, settings=dict.fromkeys(("live_fast_commands", "live_timeline", *names), True))
         features = app.of("live.settings")[-1]["features"]
         assert features["live_fast_commands"]["state"] == "on"
         assert not {features[n]["state"] for n in names} & {"on", "ready", "starting", "degraded"}

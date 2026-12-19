@@ -5,6 +5,7 @@ recognizer returns the scripted words. No model, microphone, screen or input.
 """
 import asyncio
 import json
+import time
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,7 +39,7 @@ class App:
 
     def __init__(self, tmp_path, *, mode="background", caps=APP_CAPS, elements=(SAVE, *DELETE), filtered=0.95, **cfg):
         self.sent, self.elements, self.reply = [], list(elements), lambda cmd: {"ok": True}
-        self.approve, self.reacts, self.seq, self.said = True, True, 0, ""
+        self.approve, self.reacts, self.seq, self.mic_seq, self.said = True, True, 0, 0, ""
         self.asked, self.answers, self.gate = [], [], None
         self.mode, self.caps, self.p = mode, caps, filtered
         self.cfg = Config(provider="custom:qwen4", decider="local", grounder="", runs_dir=str(tmp_path),
@@ -89,7 +90,7 @@ class App:
         self.seq += 1
         b = BytesIO()
         Image.new("RGB", size, color).save(b, "JPEG")
-        self.s.media(HEADER.pack(1, 0.0, self.seq) + b.getvalue())
+        self.s.media(HEADER.pack(1, time.monotonic(), self.seq) + b.getvalue())
 
     async def start(self, monkeypatch, fast=True):
         self.backend = LocalLiveBackend("custom:qwen4", self.cfg, chat=self.chat, stt=self)
@@ -112,7 +113,8 @@ class App:
 
     def hear(self, pcm):
         for i in range(0, len(pcm), 1920):
-            self.s.media(bytes([2]) + b"\0" * 12 + pcm[i : i + 1920])
+            self.mic_seq += 1
+            self.s.media(HEADER.pack(2, time.monotonic(), self.mic_seq) + pcm[i : i + 1920])
 
     async def say(self, text, wait=True):
         self.said = text
@@ -1012,7 +1014,7 @@ def test_the_report_says_what_runs_and_off_means_gone(live):
         await app.tell("live.settings", rev=3, settings={"live_fast_commands": True, "live_timeline": True})
         assert state(app) == (3, "on", "")
         timeline = app.of("live.settings")[-1]["features"]["live_timeline"]
-        assert timeline == {"state": "unavailable", "reason": "unsupported"}
+        assert timeline == {"state": "on", "reason": ""} and app.s.history is not None
         app.sent.clear()
         await app.say("click the Save button")
         assert app.lines() == ["click 140 110"]
