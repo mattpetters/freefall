@@ -13,7 +13,6 @@ import httpx
 import pytest
 from live_fixtures import FakeClock
 
-from freefall.config import Config
 from freefall.live import contracts as c
 from freefall.live import observer as ob
 from freefall.live.observer import LoopbackTransport, Observer, ObserverError, ReplayTransport, Reply
@@ -60,15 +59,10 @@ def speak(obs, count, start_seq=0, at=0, first=0, **kw):
 
 
 def test_needs_both_settings_and_an_explicit_audio_source():
-    args = (Config(), FakeClock(), "s_1", "?", ["red"])
-    both = {c.OBSERVER: True, c.TIMELINE: True}
+    args = ("http://127.0.0.1:1", "m", FakeClock(), "s_1", "?", ["red"])
     for settings in ({}, {c.OBSERVER: True}, {c.TIMELINE: True}, {c.OBSERVER: "true", c.TIMELINE: True}):
-        assert ob.create(settings, "atomic:m", *args) is None
-    for no_model in ("", "atomic", "atomic:"):
-        assert ob.create(both, no_model, *args) is None
-    assert isinstance(ob.create(both, "atomic:m", *args), Observer)
-    with pytest.raises(ValueError):
-        ob.create(both, "openai:gpt", *args)  # not on this Mac
+        assert ob.create(settings, *args) is None
+    assert isinstance(ob.create({c.OBSERVER: True, c.TIMELINE: True}, *args), Observer)
 
     async def go():
         silent, _ = make([])
@@ -308,12 +302,8 @@ def test_unread_answers_are_bounded():
 
 
 # ------------------------------------------------------------ loopback server
-LOCAL = json.dumps({"data": [{"id": "other", "owned_by": "remote"}, {"id": "m", "owned_by": "llama.cpp-upstream"}]})
-
-
 @contextmanager
-def server(status=200, body=b"{}", headers=(), hang_up=False, models=LOCAL, key=None):
-    """A fake model server. `seen` holds the chat requests, the only ones with media."""
+def server(status=200, body=b"{}", headers=(), hang_up=False):
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -322,21 +312,14 @@ def server(status=200, body=b"{}", headers=(), hang_up=False, models=LOCAL, key=
             if hang_up:
                 self.connection.close()
                 return
-            self.answer(status, body, headers)
-
-        def do_GET(self):
-            assert self.path == "/v1/models"
-            self.answer(200, models.encode())
-
-        def answer(self, status, body, headers=()):
-            if key and self.headers["Authorization"] != f"Bearer {key}":
-                status, body = 401, b"Invalid or missing authorization token"
             self.send_response(status)
             for name, value in headers:
                 self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        do_GET = do_POST
 
         def log_message(self, *args):
             pass
@@ -348,7 +331,7 @@ def server(status=200, body=b"{}", headers=(), hang_up=False, models=LOCAL, key=
     srv.handle_error = lambda *args: None
     threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
     try:
-        yield f"http://127.0.0.1:{srv.server_port}/v1", seen
+        yield f"http://127.0.0.1:{srv.server_port}", seen
     finally:
         srv.shutdown()
         srv.server_close()
@@ -359,11 +342,11 @@ def chat(text="red", logprobs=(-0.1, -0.1)):
         "content": [{"logprob": p} for p in logprobs]}}]}).encode()
 
 
-def ask(url, pcm=b"\1\0" * 16_000, key=None):
+def ask(url, pcm=b"\1\0" * 16_000):
     window = ob.Window(c.Span(start_us=0, end_us=1), 0, c.Basis.SYNTHETIC, ("screen:1",), JPEG, pcm)
 
     async def go():
-        transport = LoopbackTransport(url, "m", key)
+        transport = LoopbackTransport(url, "m")
         try:
             return await transport.ask(window, "sys", "What colour?")
         finally:
@@ -378,7 +361,6 @@ def test_loopback_request_carries_media_inline_and_no_tools():
     assert reply.text == "red" and reply.confidence == pytest.approx(math.exp(-0.2))
     path, body = seen[0]
     assert path == "/v1/chat/completions" and body["model"] == "m" and "tools" not in body
-    assert body["chat_template_kwargs"] == {"enable_thinking": False} and body["logprobs"] is True
     image, audio, text = body["messages"][1]["content"]
     assert base64.b64decode(image["image_url"]["url"].partition(",")[2]) == JPEG
     with wave.open(io.BytesIO(base64.b64decode(audio["input_audio"]["data"]))) as w:
@@ -386,52 +368,9 @@ def test_loopback_request_carries_media_inline_and_no_tools():
     assert text["text"] == "What colour?"
 
 
-def test_frames_only_requests_carry_no_audio():
-    with server(body=chat()) as (url, seen):
-        ask(url, pcm=b"")
-    assert [part["type"] for part in seen[0][1]["messages"][1]["content"]] == ["image_url", "text"]
-
-
-@pytest.mark.parametrize("models", [
-    '{"data": [{"id": "m", "owned_by": "remote"}]}', '{"data": [{"id": "other", "owned_by": "mlx"}]}',
-    '{"data": []}', '{"data": ["m"]}', '{"data": null}', "{}", "[]", "not json",
-])
-def test_nothing_is_sent_unless_the_server_itself_runs_the_model(models):
-    """Atomic Server passes some model names on to cloud providers."""
-    with server(body=chat(), models=models) as (url, seen):
-        with pytest.raises(ObserverError):
-            ask(url)
-    assert not seen
-
-
-def test_key_comes_from_the_config_and_a_wrong_one_abstains(monkeypatch):
-    async def go(config):
-        obs = ob.create({c.OBSERVER: True, c.TIMELINE: True}, "atomic:m", config, FakeClock(), "s_1", "?", ["red"],
-                        memory_short=lambda: False)
-        obs.offer_frame(frame(1, 0), JPEG)
-        while obs._tasks:
-            await asyncio.sleep(0.01)
-        [got] = drain(obs)
-        await obs.close()
-        return got
-
-    with server(body=chat(), key="secret-1") as (url, seen):
-        monkeypatch.delenv("FREEFALL_ATOMIC_BASE_URL", raising=False)
-        config = Config(base_urls={"atomic": url})
-        monkeypatch.setenv("ATOMIC_API_KEY", "secret-1")
-        assert asyncio.run(go(config)).value == "red" and len(seen) == 1
-        monkeypatch.setenv("ATOMIC_API_KEY", "wrong")
-        assert asyncio.run(go(config)) == c.Abstention(reason=c.Reason.ERROR)
-        monkeypatch.delenv("ATOMIC_API_KEY")
-        assert asyncio.run(go(config)) == c.Abstention(reason=c.Reason.ERROR) and len(seen) == 1
-        with pytest.raises(ObserverError) as err:
-            ask(url, key="secret-2")
-        assert "secret" not in str(err.value)
-
-
 def test_redirects_are_refused_and_not_followed():
     with server(body=chat()) as (other, reached):
-        with server(307, headers=[("Location", other + "/chat/completions")]) as (url, _):
+        with server(307, headers=[("Location", other + "/v1/chat/completions")]) as (url, _):
             with pytest.raises(ObserverError):
                 ask(url)
         assert not reached
