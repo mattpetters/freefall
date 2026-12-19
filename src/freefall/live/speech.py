@@ -50,17 +50,11 @@ _COMPLETE = re.compile(
     rf"(?:please )?(?:(?:scroll|page) (?:up|down){_AMOUNT}|scroll (?:left|right){_AMOUNT}|zoom (?:in|out){_AMOUNT}"
     rf"|go (?:back|forward)|(?:next|previous) (?:tab|page)|pause|resume|mute|unmute"
     rf"|volume (?:up|down)|turn it (?:up|down){_AMOUNT})(?: please)?")
-_SCROLL = re.compile(r"(?:please )?(?:scroll|page) ")
-# A scroll with any amount and no place, which may come before a stop: "scroll down quite a lot stop".
+# A scroll with any amount: all that may come before a stop, and, with a place, all that only adds
+# to a scroll already sent.
 _SCROLL_BY = re.compile(r"(?:please )?(?:scroll|page) (?:up|down|left|right)(?: (?:a|bit|little|lot|tiny|few|couple|of|lines?"
                         rf"|just|quite|some|much|even|more|again|slightly|further|please|\d+|{'|'.join(NUMBERS)}))*")
-# Words that start a request of their own. After an early close, deleting, closing or sending
-# keeps the words before it, but is still not just more of a scroll.
-_VERBS = {"circle", "mark", "point", "open", "launch", "click", "press", "type", "search", "find", "show", "go", "switch",
-          "select", "highlight", "play", "scroll", "zoom"}
-# "to" and "until" name an end point ("to the bottom"), which the scroll already sent will not reach.
-_NOT_MORE = _VERBS | {"close", "delete", "send", "quit", "save", "copy", "paste", "cut", "remove", "undo", "turn",
-                      "stop", "halt", "abort", "cancel", "to", "until", "till"}
+_MORE_SCROLL = re.compile(_SCROLL_BY.pattern + r"(?: (?:in|on) (?:the|this)(?: (?!and\b|then\b)[\w']+){1,3})?")
 # A mark that ends in one of these nouns closes early: "circle the Save" may still grow into
 # "Save draft button". "tab", "menu", "bar" and "box" can grow too ("tab bar", "menu item").
 _MARK_NOUNS = {"button", "link", "field", "checkbox"}
@@ -111,8 +105,11 @@ def stands_alone(text: str) -> bool:
     """Speech right after an early close that starts a request of its own ("open mail"), unlike
     "to the bottom". Deleting, closing or sending is left out: those keep the words before them."""
     words = [w for w in _words(text).split(" ") if w not in {"please", "now", "and", "then", "ok", "okay"}]
-    question = {"what", "why", "how", "who", "does", "is", "are", "can"}
-    return complete_command(text) or (len(words) > 1 and words[0] in _VERBS | question)
+    if len(words) > 1 and (text.rstrip().endswith("?") or words[0] in {"what", "why", "how", "who", "does", "is", "are", "can"}):
+        return True
+    return complete_command(text) or (len(words) > 1 and words[0] in {
+        "circle", "mark", "point", "open", "launch", "click", "press", "type", "search", "find", "show", "go", "switch", "select",
+        "highlight", "play", "scroll", "zoom"})
 
 
 def complete_command(text: str) -> bool:
@@ -428,12 +425,11 @@ class LocalSpeechStream:
                 self._cancel(u, "tail")
                 return
             courtesy = bool(u.lead) and _words(text) in {"please", "thanks", "thank you"}
-            # "scroll down... a lot": the scroll was already asked for, so whatever only goes on
-            # about it sends no second one.
-            # ponytail: the amount or place said after the pause is lost. Sending only the
-            # difference needs the agent to know what the first scroll did.
-            more = (u.near and u.lead_id == self._asked and _SCROLL.match(_words(u.lead))
-                    and not (stands_alone(text) or _NOT_MORE & set(_words(text).split())))
+            # "scroll down... a lot": the scroll was already asked for, so more of it sends no second
+            # one. Only known amounts and a place count: losing a real request is worse.
+            # ponytail: what was said after the pause is lost. Sending only the difference needs
+            # the agent to know what the first scroll did.
+            more = u.near and u.lead_id == self._asked and _MORE_SCROLL.fullmatch(_words(f"{u.lead} {text}"))
             if courtesy or more:
                 if u.lead_id == self._asked:
                     self._asked = u.id  # so a third part still knows the request went out
@@ -470,11 +466,9 @@ class LocalSpeechStream:
         """The whole sentence when u continues one that was closed early: "stop" + "the music"."""
         if not u.lead or not text or stands_alone(text):
             return text
-        if not _is(IntentKind.MARK, u.lead):
-            return f"{u.lead.rstrip(' .,!…')} {text}"
-        # A question after a mark is its own request. Otherwise the mark keeps its full stop:
-        # if this is a new sentence, the planner can see that.
-        return text if text.rstrip().endswith("?") else f"{u.lead} {text}"
+        # A mark keeps its full stop: if this is a new sentence, the planner can see that.
+        lead = u.lead if _is(IntentKind.MARK, u.lead) else u.lead.rstrip(" .,!…")
+        return f"{lead} {text}"
 
     def _stops(self, u: _Utterance, text: str) -> bool:
         if not text:

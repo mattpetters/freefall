@@ -582,19 +582,26 @@ def test_a_courtesy_between_the_scroll_and_the_amount_adds_no_request():
     assert run(go()) == {"final": 1, "courtesy": 1, "qualifier": 1}
 
 
+@pytest.mark.parametrize("first", ["Scroll down", "Go back"])
 @pytest.mark.parametrize("rest", ["and close the window", "then delete it", "undo that", "all the way to the bottom",
-                                  "What does it do?"])
-def test_something_new_after_a_scroll_still_reaches_the_planner(rest):
+                                  "summarize this page", "tell me what it says", "new tab", "refresh the page",
+                                  "minimize the window", "download the file", "I need the invoice",
+                                  "in the sidebar and close the window", "What does it do?", "What's on this page?",
+                                  "Did that work?", "Where is the save button?"])
+def test_something_new_after_an_early_command_still_reaches_the_planner(first, rest):
     async def go():
         w = World()
-        await w.say("Scroll down")
+        await w.say(first)
         await w.quiet(400)
         await w.say(rest)
         await w.quiet(1200)
         await w.settle()
-        return w.speech.outcomes["final"]
+        return w.ends()
 
-    assert run(go()) == 2
+    ends = run(go())
+    assert [state for state, _ in ends] == ["final", "final"] and ends[1][1].endswith(rest)
+    if rest.endswith("?"):
+        assert ends[1][1] == rest  # a question never carries the command that already ran
 
 
 def test_a_stop_split_from_its_scroll_is_not_swallowed():
