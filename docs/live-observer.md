@@ -1,6 +1,7 @@
 # Local audiovisual observer (experimental)
 
-**Status: measured once on synthetic media (2026-12-18). Keep it off.** It
+**Status: connected to local Live, off by default, not yet tried with a real screen, voice or speaker.**
+See [In Live](#in-live) and [Try it](#try-it). The model was measured once on synthetic media (2026-12-18). It
 answered every color question correctly in about 0.2 s. It gave no benefit that
 the screen history and sound cues do not already give. Its cost to the planner
 has not been measured yet. The numbers are for MiniCPM-o 4.5 on its own local
@@ -13,7 +14,114 @@ becomes `Evidence`, with the frame and audio it came from and an expiry time.
 It cannot act. It has no tools, no speech output and no say over transcripts.
 Its answers are untrusted data, like text read from the screen.
 
-## Use
+## In Live
+
+The code is `src/freefall/live/watch.py`. The user sets the question by voice:
+
+| The user says | What happens |
+|---|---|
+| "Tell me when the light turns red" | The observer is asked once a second: `Is this true now? "the light is red"`. The answers are yes and no. |
+| "Mark it when the music starts" | The same, with "the music is playing". |
+| "Did the light turn red just now?" | Freefall answers from the observer's own answers of the last 8 seconds. |
+| "Stop watching" | The request ends. "Stop" also ends it. |
+| "Tell me when it changes", "... turns red and click Save", "... blinks three times" | Freefall says that it cannot watch for that. It starts nothing. |
+
+**The choice.** Every question has the same two answers, yes and no. A short list of verbs in `watch.py` changes
+the user's sentence into a statement that one picture, or one second of sound, can show. No model does this
+step. Change, count, order, duration and double conditions do not fit, so Freefall refuses them in words.
+"Click Save when the light turns red" is not a request for the observer. It goes to the planner, as before.
+
+Rules:
+
+- One request at a time. A new one replaces the old one. It ends after 5 minutes, or 1 minute after the first yes.
+- The first yes is reported once, with the time since then if that is 2 seconds or more.
+- A question about the last seconds counts only answers to the same statement, and only clear ones. "Not that I
+  saw" also says how often Freefall looked. If the question is about something that nobody watched, Freefall says so.
+- If the speech check was unsure that the user spoke to Freefall, nothing starts and Freefall asks.
+- Requests with "when I said ..." still go to the screen history.
+
+**What appears on the screen.** Nothing is spoken.
+
+| Result | Mark | Text |
+|---|---|---|
+| The first yes of the observer | Yes: a frame around the whole picture, 12 s, with the statement | Yes |
+| The next sudden sound from the app (app audio without the observer) | Yes, the same frame | Yes |
+| No, "unknown", an unsure answer | No | No |
+| The answer to "did ... just now?" | No | Yes |
+| Request accepted, refused, ended or expired. Server missing or not answering | No | Yes |
+
+The frame is around the whole picture because the observer cannot say where something is.
+
+**What it can never do.** `watch.py` has no path to a click, key or scroll. The text holds fixed words and the user's
+own statement, never words of the model. Observer answers do not go to the planner or into the user's transcript.
+
+**Sound.** With `live_playback` on and running, the observer hears the target app. Otherwise it hears the microphone.
+It never hears both. If the app sends no sound for 1.5 s, the observer goes on with pictures alone.
+App audio goes to the observer and to the sound cue (`acoustics.py`), and nowhere else.
+With `live_playback` on and no observer, only "when the music starts" and similar requests work. Freefall then marks
+the next sudden sound, and says that it cannot tell what kind of sound it is.
+
+**When it forgets.** On another app in front (without a target app) or another display, the memory is cleared, and the observer drops all media
+and unread answers and goes on with the new picture. On a stop, the request ends. On a privacy guard trip, Live
+off, a closed connection or a changed setting, the observer, its tasks and the app audio end. Nothing is kept
+for the next session.
+
+**When the server fails.** Freefall checks every 5 seconds whether the server answers, and Settings shows the result. If
+it stops during a request, Freefall says so once and keeps trying. Commands do not wait for the observer.
+
+## Try it
+
+This needs the Mac app and the brain from the same revision. The app must advertise `live.playback.v1` for app audio.
+
+1. Build both, with `make app` in the checkout that the app uses. This writes the path of that checkout
+   to the app's `brain.json`. The app is `app/build/Freefall.app`.
+2. Start the model server: `scripts/live_observer/serve.sh run /Volumes/seagate2tb/freefall-observer`.
+   The first start from that drive took about 10 minutes.
+3. Add to `~/.config/freefall/config.toml`, above any `[section]`:
+
+   ```toml
+   live_observer_url = "http://127.0.0.1:18791"
+   live_observer_model = "/Volumes/seagate2tb/freefall-observer/model"
+   log_sessions = true   # optional: one trace per session, without words or media
+   ```
+
+4. Quit and reopen Freefall, so that the brain reads the file. Use local Live.
+5. In Settings, switch on fast commands, screen history and the observer. Sound from the target app also needs
+   Background mode with a target app, because Freefall never records the whole Mac.
+6. Start Live. Settings must say "Running." for the observer. Then say "Tell me when the light turns red."
+
+To go back, switch the observer and the app audio off in Settings. This takes effect at once, also during Live. Then stop the
+server with Control-C. To undo all of it, also remove the two `live_observer_` lines.
+
+### What only a real run can show
+
+- Whether the answers are right on real screens. A "yes" is a bare claim by the model, and a wrong one is shown as a mark.
+- Whether the model can say that sound is absent. In the measurement below it probably never did.
+- Whether the planner becomes slower while the observer runs.
+- Whether one look a second and a frame around the whole screen feel good enough.
+- The delay from the real event to the mark.
+- Whether macOS gives the app's sound without a new permission prompt.
+
+**Echo, with the Mac's built-in speakers and the laptop microphone** (no headphones, and no Bluetooth speaker). Sound from
+the Mac reaches the microphone, so check all of these:
+
+1. Play a video in which somebody says "click Save" or "stop". Freefall must do nothing. Count every command and every
+   "Was that for me?". Nothing but the check for speech that is meant for Freefall (code name: addressee
+   filter) protects against the copy in the room.
+2. Speak a command and a "stop" while the video plays. Freefall must still hear them.
+3. Start a click that needs confirmation while the video plays. Speech from the speakers can hold it back. It must not
+   cancel or approve it.
+4. With app audio off, say "Tell me when the music starts" and play music. The observer then hears it through the microphone.
+5. With app audio on, do the same. Compare the delay and the wrong answers.
+6. Say "Tell me when you hear a bell" with no bell. Your own voice or room noise must not count as one.
+
+`tests/test_live_watch.py` covers a part of this with generated sound: app audio alone is never transcribed
+(`test_app_audio_is_never_speech`), a quieter copy in the microphone gives no command when the filter says no
+(`test_speakers_in_the_room_do_not_give_commands`), and the observer hears one source
+(`test_the_observer_hears_one_source`). In these tests the filter's answer is scripted. They do not show that the
+real filter turns the echo away.
+
+## Use in code
 
 ```python
 from freefall.live import observer
@@ -52,7 +160,7 @@ depends on it.
 
 - With audio, a window is one second of unbroken audio. It uses the newest frame
   captured in that second, or up to 0.5 s before it.
-- Without audio, each window is one frame. A frame is taken when at least 0.9 s has
+- Without audio, or when no sound came for 1.5 s, each window is one frame. A frame is taken when at least 0.9 s has
   passed since the last one taken, so a frame that comes a little early still counts.
 - The span covers the media that was sent. `source_ids` names the one frame that
   was seen, and the audio chunks.
@@ -71,7 +179,7 @@ depends on it.
 | Server missing or connection lost | `Abstention(unavailable)`. The next window tries again. |
 | Redirect, HTTP error, oversized or malformed reply, answer not on the list | `Abstention(error)` |
 | Model says "unknown", or is unsure | `Abstention(low_confidence)` |
-| Reply arrives after its expiry (3 s after capture) | `Abstention(expired)` |
+| Reply arrives after its expiry (3 s after capture, 8 s in Live) | `Abstention(expired)` |
 | No usable frame | `Abstention(missing)`. The model is not asked. |
 | macOS reports memory pressure | `Abstention(unavailable)`. The model is not asked. |
 | Audio chunk lost, or its clock jumps | `Loss`, from the start of the dropped audio to the start of the next chunk. Audio from both sides is never joined. |

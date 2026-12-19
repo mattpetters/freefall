@@ -59,6 +59,7 @@ class ScreenHistory:
         self.timeline = Timeline(session, clock)
         self._client = OffsetMapper()  # frames and sound carry the same clock, and sound comes often
         self._samples = AudioAligner(session, Source.MIC, stamp_at_end=stamp_at_end)
+        self._played = AudioAligner(session, Source.PLAYBACK, stamp_at_end=False)
         self._heard: OrderedDict[str, SpeechUpdate] = OrderedDict()  # newest text of each utterance
 
     # ----------------------------------------------------------------- timing
@@ -77,6 +78,10 @@ class ScreenHistory:
         """Timing of one microphone chunk, after a Loss if audio went missing before it."""
         self.prune()  # sound keeps coming when the screen does not
         return self._samples.place(seq, samples, self._place(ts, received_us), received_us)
+
+    def playback(self, seq: int, samples: int, ts: float, received_us: int) -> list[Loss | AudioRef]:
+        """The same for one chunk of app audio."""
+        return self._played.place(seq, samples, self._place(ts, received_us), received_us)
 
     # ----------------------------------------------------------------- speech
     def hear(self, speech: SpeechUpdate) -> None:

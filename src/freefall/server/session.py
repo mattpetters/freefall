@@ -27,6 +27,7 @@ from ..live import contracts as c
 from ..live.history import ScreenHistory
 from ..live.targets import Snapshot
 from ..live.trace import TraceWriter
+from ..live.watch import Watch
 from ..types import Frame
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 
@@ -114,6 +115,7 @@ class Session:
         self.frame_refs = {}  # seq -> (place, FrameRef), only while fast commands run
         self.frame_place = self.seen_display = None
         self.history = None  # live.history.ScreenHistory, only while live_timeline runs (sync_history)
+        self.watch = None  # live.watch.Watch: the observer and app audio, only while the history runs (sync_watch)
         self.geometry_rev = self.target_rev = 0
         self.switched_us = -1  # when target_rev last changed
         self.telemetry = None  # also set by the bench for planner runs
@@ -246,6 +248,12 @@ class Session:
         elif self.live_request.allowed[c.TIMELINE]:  # only fast commands ask it anything, so it runs with them or not at all
             state = states.get(c.FAST_COMMANDS)
             states[c.TIMELINE] = state if state and state[0] != "on" else ("unavailable", c.Reason.MISSING.value)
+        for name in (c.PLAYBACK, c.OBSERVER):
+            if self.live_request.allowed[name]:
+                state = states.get(c.TIMELINE, ("unavailable", c.Reason.MISSING.value))
+                states[name] = state if state[0] != "on" else ("starting", "")
+        if self.watch is not None:
+            states |= self.watch.states()
         await self.emit("live.settings", **live_report(self.live_request, states))
 
     async def change_settings(self, data):
@@ -255,11 +263,14 @@ class Session:
             request = self.live_request  # no report could answer it: keep what runs
         if request.rev > self.live_request.rev:
             self.live_request, cut = request, False
+            if self.watch is not None and self.watch.key != Watch.key_of(self):
+                self.watch.halt()
             if not (request.allowed[c.TIMELINE] and request.allowed[c.FAST_COMMANDS]):
                 cut = self.drop_history()  # before anything that waits
             if self.live is not None:
                 await self.live.use_fast(request.allowed[c.FAST_COMMANDS])
             self.sync_history()
+            await self.sync_watch()
             if cut:
                 await self.live.say_forgotten()
         await self.report_settings()
@@ -275,16 +286,39 @@ class Session:
         else:
             self.drop_history()
 
+    async def sync_watch(self):
+        """Start or end the observer and the app audio, as the settings and the history allow."""
+        on = self.live_request.allowed
+        want = self.history is not None and (on[c.OBSERVER] or on[c.PLAYBACK])
+        if self.watch is not None and not (want and self.watch.key == Watch.key_of(self)):
+            if await self.end_watch() and self.live is not None:
+                await self.live._notice("I stopped watching, because a setting changed.")
+        if want and self.watch is None:
+            self.watch = Watch(self)
+            await self.watch.start()
+
+    async def end_watch(self):
+        """No observer task and no app audio is left on return. True if that cut off a request."""
+        watch, self.watch = self.watch, None
+        if watch is None:
+            return False
+        await watch.close()
+        return watch.cut
+
     def forget(self):
         """Clear the memory at once: guard trip, another app in front, another display, stop.
         True if that cut off an answer about it."""
         if self.history is None:
             return False
         self.history.clear()
+        if self.watch is not None:
+            self.watch.forget()
         return self.live is not None and self.live.forget()
 
     def drop_history(self):
         cut = self.forget()
+        if self.watch is not None:
+            self.watch.halt()
         self.history = None
         return cut
 
@@ -378,6 +412,12 @@ class Session:
                 raise ValueError("invalid or oversized PCM16")
             self.audio.extend(payload)
             return
+        if kind == c.MEDIA_PLAYBACK and c.CAP_PLAYBACK in self.capabilities:
+            if not payload or len(payload) % 2 or len(payload) > c.MEDIA_RATE * 2:
+                raise ValueError("invalid app audio")
+            if self.watch is not None:  # else it was sent before the app heard that it may not
+                self.watch.play(payload, ts, seq)
+            return
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
         try:
@@ -397,6 +437,8 @@ class Session:
             work = None
             if g.tripped:
                 self.forget()  # now, not when the task below gets its turn
+                if self.watch is not None:
+                    self.watch.halt()
             elif self.history is not None:  # nobody may say later what was on screen here
                 now = c.to_us(self.clock.now())
                 self.history.timeline.add(c.Loss(
@@ -428,6 +470,8 @@ class Session:
         if self.history is not None:  # only past the guard
             ref = self.frame_ref(frame, self.history.frame_header(seq, ts, c.to_us(frame.t)))
             self.history.timeline.add_frame(ref, payload)
+            if self.watch is not None:
+                self.watch.see(ref, payload)
         elif self.live is not None and self.live.fast:
             self.newest_ref()  # fix its revisions now, not when someone asks
 
@@ -529,6 +573,9 @@ class Session:
             case "live.sound":
                 if self.live and getattr(self.live.backend, "cues_enabled", False):
                     self.live.backend.sound_event(d)
+            case "live.playback":
+                if self.watch is not None:
+                    await self.watch.playback_state(d)
             case "ax.result" | "live.appResult" | "live.focusResult":
                 self.resolve(d["query_id"], d)
             case "ax.elements":
@@ -725,11 +772,13 @@ class Session:
         self.sync_history()
         self.audio.clear()
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
+        await self.sync_watch()  # after live.state: the app takes requests for its sound only during Live
         await self.report_settings()
         await self.label("Listening")
 
     async def live_stop(self, *, notify=True):
         self.drop_history()
+        await self.end_watch()
         agent, self.live = self.live, None
         if agent is not None:
             await agent.close()
@@ -800,6 +849,7 @@ class Session:
     async def stop(self, notify=True, *, why=c.InterruptKind.STOP, heard=False):
         """`heard`: the speech stream ended the work already and keeps what was said next."""
         self.forget()
+        watching = self.watch is not None and self.watch.drop()
         self.stopping = True
         self.audio.clear()
         if self.live is not None:
@@ -815,6 +865,8 @@ class Session:
             self.current = None
         self.stopping = False
         if notify:
+            if watching and self.live is not None:
+                await self.live._notice("I stopped watching.")
             await self.label("Paused")
             await self.publish_tasks()
 

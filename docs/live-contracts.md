@@ -5,7 +5,7 @@ audiovisual observer) share the types in `src/freefall/live/contracts.py` and
 the redacted trace in `src/freefall/live/trace.py`. Fast commands run in local
 Live (see [Fast commands at run time](#fast-commands-at-run-time)), and so does the screen
 history (see [Screen history at run time](#screen-history-at-run-time)). App audio and the
-observer are not connected yet. All four are off by default.
+observer run with it (see [live-observer.md](live-observer.md#in-live)). All four are off by default.
 
 ## Example
 
@@ -149,11 +149,11 @@ The four settings are `live_fast_commands`, `live_timeline`, `live_playback` and
 `live_observer`. All are off by default. `effective_settings` applies the rule
 that playback and the observer need the timeline. Only a literal `True` enables
 a setting. The config fields `live_observer_url` and `live_observer_model` name the
-observer's model server. Both are empty by default, and nothing reads them yet.
+observer's model server. Both are empty by default, and the observer then reports `unavailable`.
 
 Tasks F, H and I have confirmed the media extension: both capabilities, kind 4 for
-app audio, and the unchanged 13-byte media header. Nothing advertises either
-capability yet. The app will list them in `session.create`:
+app audio, and the unchanged 13-byte media header. The app lists `live.playback.v1` in
+`session.create`. Nothing advertises `live.timedMedia.v1` yet.
 
 | Capability | Promise |
 |---|---|
@@ -161,7 +161,10 @@ capability yet. The app will list them in `session.create`:
 | `live.playback.v1` | The app can send media kind 4: app audio, PCM16LE, 24 kHz, mono, with its own sequence numbers. |
 
 The brain accepts kind 4 only if the app advertised it, the effective setting is
-on, the brain asked for it, and the connection is loopback. Kind 4 never
+on, the brain asked for it, and the connection is loopback. The brain asks with
+`live.playback` `{id, on, app}`. The app answers with `live.playback` `{id, state, reason}`, where the state is
+`on` or `ended`. It refuses any app other than the session's target that the user allowed in Settings, and a brain on
+another machine. The capture ends on `on: false`, Stop, Live off, a changed setting or a closed connection. Kind 4 never
 reaches speech-to-text. An app without these capabilities keeps today's behavior.
 An incompatible change gets a new name ending in `.v2`.
 

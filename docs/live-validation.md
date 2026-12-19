@@ -58,7 +58,7 @@ Three behaviors are safe but easy to misunderstand. Each has a passing test.
 
 Three safety checks were removed one at a time. Without the last check or the wait for an unsettled
 action, the tests failed. Without the ticket's own generation check they still passed: `check_dispatch`
-and the cancelled task cover the same case, so these tests do not prove that check on its own. An observer crash cannot be tested at I1, because nothing connects the observer.
+and the cancelled task cover the same case, so these tests do not prove that check on its own. The observer was not connected at I1. Its failures are tested in `tests/test_live_watch.py`.
 
 ## Limits of the evaluation runner
 
