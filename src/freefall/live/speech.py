@@ -37,10 +37,12 @@ MAX_EVENTS = 256  # unread events, over a minute of constant talk
 MAX_TEXT = 4000  # contract limit. Twenty seconds of speech is far shorter.
 
 _STOP = r"(?:stop|halt|abort|cancel|never ?mind)(?: (?:stop|it|that|this|now|right now|please|everything|scrolling|(?:the|this|that) task))*"
-_HOLD = r"(?:wait|hold on|hang on)(?: (?:a|one) (?:second|sec|minute|moment))?"
-_WHOLE_STOP = re.compile(rf"(?:(?:ok|okay|hey|oh|please|no|wait|actually|free ?fall) )*(?:{_STOP}|{_HOLD})")
-_ENDS_IN_HOLD = re.compile(rf"(?:.* )?{_HOLD}")
-_ACTUALLY_STOP = re.compile(rf".*\b(?:actually|wait) {_STOP}")
+_HOLD = r"(?:wait|hold on|hang on)(?: (?:just )?(?:a|one) (?:second|sec|minute|moment))?"
+# Each word fits in one place only, so a long run of them cannot make the match slow.
+_WHOLE_STOP = re.compile(rf"(?:(?:ok|okay|hey|oh|please|no|actually|free ?fall|{_HOLD}) )*(?:{_STOP}(?: {_HOLD})*|{_HOLD})(?: please)?")
+_ENDS_IN_HOLD = re.compile(rf"(?:.* )?{_HOLD}(?: please)?")
+_ACTUALLY_STOP = re.compile(rf".*\b(?:actually|{_HOLD}) {_STOP}")
+_TARGET_THEN_STOP = re.compile(rf"(.+?) (?:stop|{_HOLD})")
 _ENDS_IN_STOP = re.compile(rf"(?:.* )?{_STOP}")
 # "Click no cancel" without punctuation: a retraction or a button name? "With no stop" is clear.
 _MAYBE_STOP = re.compile(rf".*\b(?<!with )(?<!is )(?<!has )(?<!have )(?<!want )(?<!there's )no {_STOP}")
@@ -93,23 +95,24 @@ def retracts(text: str) -> bool:
 def _command_then_stop(words: str) -> bool:
     """"Okay scroll down a lot stop", "scroll down no stop": no break, so only a whole command may come
     before the stop. A scroll with a place is left out: "... in the bus stop"."""
-    heads = (LEAD.sub("", words[:gap.start()]).removesuffix(" no") for gap in re.finditer(rf" (?={_STOP}$)", words))
+    heads = (LEAD.sub("", words[:gap.start()]).removesuffix(" no") for gap in re.finditer(rf" (?=(?:{_STOP}|{_HOLD})$)", words))
     return any(_COMPLETE.fullmatch(h) or _SCROLL_BY.fullmatch(h) for h in heads)
 
 
-def _click_then_stop(text: str) -> bool:
-    """"Click Harbor Stop." may be a stop after a click, or a button with that name. The recognizer
-    drops the pause between them. While work runs it counts as a stop: a missed stop is worse than
+def _target_then_stop(text: str) -> bool:
+    """"Click Harbor Stop." or "Circle Harbor Wait." may be a stop after a command, or a control
+    with that name. The recognizer drops the pause between them. While work runs it counts as a stop: a missed stop is worse than
     a repeat, and the repeat is a request because the work has ended by then."""
-    words = _words(text)
-    r = request(words.removesuffix(" stop")) if words.endswith(" stop") else None
-    return r is not None and r[0] is IntentKind.SELECT and r[1] not in {"the", "a", "an", "no"}
+    m = _TARGET_THEN_STOP.fullmatch(_words(text))
+    r = request(m[1]) if m else None
+    return r is not None and r[0] is not IntentKind.SCROLL and r[1] not in {"the", "a", "an", "no"}
 
 
 def _respaced(text: str, partial: str) -> str:
-    """The partial, if the final only ran its words together: "No clicksaddle" for "No click saddle"."""
-    a, b = _words(text), _words(partial)
-    return partial if a.replace(" ", "") == b.replace(" ", "") and b.count(" ") > a.count(" ") else text
+    """The partial, if the final ran the words of a command together: "No clicksaddle" for "No click
+    saddle". Else the final is better: it heard more, and "YouTube" is no "You Tube"."""
+    same = _words(text).replace(" ", "") == _words(partial).replace(" ", "")
+    return partial if same and request(partial) and not request(text) else text
 
 
 def unclear(text: str) -> bool:
@@ -436,7 +439,7 @@ class LocalSpeechStream:
                 return
             u.words = u.held = True
             self._sync(u)
-            if self._stops(u, text) or (self._working(u) and _click_then_stop(text)):
+            if self._stops(u, text) or (self._working(u) and _target_then_stop(text)):
                 self._spoken_stop(u, quiet=True)
                 return
             if u.tail:

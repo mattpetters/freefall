@@ -32,8 +32,8 @@ from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
 from . import cues
 from .base import LiveEvent, Usage, resample_pcm16
-from .fast_commands import normalize
-from .speech import LocalSpeechStream, stands_alone
+from .fast_commands import normalize, request
+from .speech import LocalSpeechStream, complete_command
 from .trace import Outcome, TraceKind
 
 RATE = 24_000
@@ -256,17 +256,19 @@ class LocalLiveBackend:
             # The scores depend on this wording. Run tests/live_acceptance_speech.py after a change.
             "Is the speaker ordering their computer to do something, such as click, mark, scroll, open, find, search, "
             "show, type, pause, turn it up or stop, or asking it a question, such as what is on the screen, what a "
-            "button does or where a menu is? An order may begin with no, actually or don't. Say yes for an "
-            "instruction to set, change or cancel a future action triggered by a sound. Reject a tutorial that tells "
+            "button does, where a menu is or how to do something on the Mac? An order may begin with no, actually or don't. "
+            "Say yes for an instruction to set, change or cancel a future action triggered by a sound. Reject a tutorial that tells "
             "what I, we or you do (\"I'm going to click\", \"we're going to open\", \"then you scroll\"), conversation "
             "between people, lyrics, narration, sound effects, ads and requests to a video audience, such as to "
             "subscribe, like, comment or click a link below or in the description."
         )
         said, prior = text, self.pending_question()
         # Speech-to-text drops the pause: "No click Saddle" reads as a ban, and "No, click Saddle" as an order.
-        lead = re.match(r"(no|wait|actually) (?=\w)", text, re.I)
-        if lead and stands_alone(text[lead.end():]):
-            text = f"{lead[1]}, {text[lead.end():]}"
+        # "No open tabs" is no command, so the rest must be one that the grammar knows.
+        lead = re.match(r"(no|wait) (?=\w)", text, re.I)
+        rest = text[lead.end():] if lead else ""
+        if rest and (request(rest) or complete_command(rest)):
+            text = f"{lead[1]}, {rest}"
         if prior:
             question.instructions += (
                 " Judge only the latest utterance. A direct reply supplying the missing detail counts. "

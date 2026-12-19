@@ -906,7 +906,9 @@ def test_the_addressee_question_names_commands_and_playback(live):
     live(scenario)
 
 
-@pytest.mark.parametrize("heard, judged", [("No click Save.", "No, click Save."), ("Actually open Mail.", "Actually, open Mail."),
+@pytest.mark.parametrize("heard, judged", [("No click Save.", "No, click Save."), ("No go back.", "No, go back."),
+                                           *[(t, t) for t in ("No open tabs.", "No show tonight.", "No search results.",
+                                                              "No play, no pay.", "Actually open Mail.")],
                                            ("No, click Save.",) * 2, ("No one came.",) * 2, ("No problem.",) * 2])
 def test_the_addressee_check_gets_the_pause_back_before_a_command(live, heard, judged):
     async def scenario(app):

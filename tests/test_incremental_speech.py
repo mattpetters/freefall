@@ -853,7 +853,9 @@ def test_an_unfinished_sentence_is_final_but_not_complete():
 
 def test_phrase_rules():
     for t in ("Stop.", "Stop, stop!", "no wait, stop it", "Never mind.", "cancel that please",
-              "Wait.", "No, wait!", "Hold on.", "Hold on a second.", "Hang on.", "Free fall stop.", "Hey Freefall, stop."):
+              "Wait.", "No, wait!", "Hold on.", "Hold on a second.", "Hang on.", "Free fall stop.", "Hey Freefall, stop.",
+              "Hold on hold on.", "hang on wait", "hold on wait", "hold on stop", "Hold on just a second.", "Wait, please.",
+              "stop wait", "wait wait stop"):
         assert is_stop(t), t
     for t in ("stop the music", "don't stop", "click the stop button", "bus stop", "", "Wait for me outside.", "Click Wait.",
               "hold on to that file", "Wait, the other button.", "free fall"):
@@ -864,8 +866,10 @@ def test_phrase_rules():
               "Okay scroll down stop", "Scroll down a lot stop", "scroll down five lines stop",
               "scroll down a lot more stop", "scroll down quite a lot stop", "scroll down just a little stop",
               "scroll down a few more lines stop", "Scroll down no stop.", "Scroll down, no stop.", "scroll down wait stop",
-              "Click Harbor No Wait Stop.", "Click Harbor, no wait stop.", "Click Save, wait.", "Click Save. Hold on."):
+              "Click Harbor No Wait Stop.", "Click Harbor, no wait stop.", "Click Save, wait.", "Click Save. Hold on.", "Scroll down wait.", "click save hold on stop"):
         assert retracts(t), t
+    for word in ("wait", "stop", "hold on", "wait please", "stop wait"):
+        assert not is_stop(f"{word} " * 200 + "x") and not retracts(f"{word} " * 200 + "x")  # and quickly
     for t in ("find a route with no stop", "Find a route, no stop.", "click no cancel", "click the stop button",
               "Did it actually stop?", "book a non-stop",
               "scroll down in the bus stop"):
@@ -888,7 +892,7 @@ def test_phrase_rules():
 
 
 @pytest.mark.parametrize("text", ["wait", "hold on", "free fall stop", "scroll down no stop", "click harbor no wait stop",
-                                  "click harbor stop"])
+                                  "click harbor stop", "circle harbor stop", "click harbor wait", "hold on hold on"])
 def test_no_stop_waits_for_the_addressee_check(text):
     async def go():
         w = World(busy=True, directed=False)
@@ -902,7 +906,8 @@ def test_no_stop_waits_for_the_addressee_check(text):
 
 
 @pytest.mark.parametrize("text,busy", [("click harbor stop", False), ("click the stop", True), ("click stop", True),
-                                       ("click the stop button", True), ("find the bus stop", True), ("wait for me", True)])
+                                       ("click the stop button", True), ("find the bus stop", True), ("wait for me", True),
+                                       ("click wait", True), ("circle harbor stop", False), ("mark the stop", True)])
 def test_a_request_that_only_looks_like_a_stop_is_kept(text, busy):
     async def go():
         w = World(busy=busy)
@@ -929,7 +934,8 @@ def test_wait_in_the_middle_of_a_sentence_drops_nothing():
 
 def test_a_final_that_runs_words_together_keeps_the_spaces_of_the_partial():
     assert _respaced("No clicksaddle.", "No click saddle.") == "No click saddle."
-    for final, partial in (("No click saddle.", "No clicksaddle."), ("Click Save.", "Click Safe."), ("Click Save.", ""),
+    for final, partial in (("No click saddle.", "No clicksaddle."), ("Click YouTube.", "Click You Tube."),
+                           ("Open Dropbox.", "Open Drop box."), ("Click Save.", "Click Safe."), ("Click Save.", ""),
                            ("Don't click Save.", "Click Save.")):
         assert _respaced(final, partial) == final
 
