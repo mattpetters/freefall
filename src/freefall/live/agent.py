@@ -137,7 +137,6 @@ class Ticket:
         self.speech, self.intent, self.proposal = speech, intent, proposal
         self.reason: c.Reason | None = None  # why it was refused
         self.sent_t = 0.0
-        self.target_rev = agent.s.target_rev  # the front app this was meant for
 
     async def prepare(self) -> None:
         """What has to be asked again. This may wait, so it decides nothing except a refusal."""
@@ -181,7 +180,7 @@ class Ticket:
                                    or state.now_us - state.newest.header.span.end_us > c.MAX_FRAME_AGE_US):
                     no = c.Abstention(reason=c.Reason.EXPIRED)
                 # The app reports a switch before it sends a frame of the new front app.
-                if no is None and not self.target_rev == state.newest.target_rev == s.target_rev:
+                if no is None and (self.agent.switched_since(self.speech) or state.newest.target_rev != s.target_rev):
                     no = c.Abstention(reason=c.Reason.TARGET_CHANGED)
                 self.reason = no.reason if no else None
             self.sent_t = s.clock.now()
@@ -287,6 +286,7 @@ class LiveAgent:
         self.watchers: set[asyncio.Task] = set()  # work that is not input, so it does not count as busy
         self.hearing: asyncio.Task | None = None
         self.looking: asyncio.Task | None = None
+        self.delegate: asyncio.Task | None = None  # waits for the delegated task. Cancelling it ends that task
         self.told: tuple[int, bool] | None = None  # (generation, paused) as the app last heard it
         self.spoken: set[str] = set()  # utterances whose start is traced
         self.mic_seq = self.mic_samples = 0
@@ -389,12 +389,16 @@ class LiveAgent:
         memory is gone when this returns. Live itself goes on either way."""
         if on == self.fast or (on and not getattr(self.backend, "filters_speech", False)):
             return
-        work = [*self.tasks, *self.watchers]
+        work = [t for t in (*self.tasks, *self.watchers) if t is not self.delegate]
         for t in work:
             t.cancel()
         self.backend.cancel_turn()
         self.backend.clarification = None
         await asyncio.gather(*work, return_exceptions=True)  # before the checks go away with the switch
+        if self.delegate and not self.delegate.done():  # a delegated task is the user's, not ours to end
+            for kept in (self.tasks, self.watchers):
+                kept.discard(self.delegate)
+            (self.watchers if on else self.tasks).add(self.delegate)
         if on:
             self.fast = True
             self.hearing = asyncio.create_task(self._listen(self.backend.start_stream(self.clock, self.s.id, self._busy)))
@@ -565,6 +569,11 @@ class LiveAgent:
             await self._notice("Something went wrong after I sent that. Check the screen before you ask again." if sent
                                else "Something went wrong. Nothing was sent. Please ask again.")
 
+    def switched_since(self, speech: c.SpeechUpdate) -> bool:
+        """Did another app come to the front after the user began to speak? The request was
+        for the app before that, however many attempts and new frames came in between."""
+        return self.s.switched_us >= speech.header.span.start_us
+
     async def _do_fast(self, speech: c.SpeechUpdate, intent: c.Intent) -> None:
         """It acts at most once: only a refused attempt is repeated."""
         s, kind = self.s, intent.kind
@@ -574,6 +583,8 @@ class LiveAgent:
                 return
             found, reason = False, c.Reason.MISSING
             for _ in range(ATTEMPTS):
+                if self.switched_since(speech):
+                    break  # for good: a later attempt would act in the new app
                 proposal = None
                 if intent.target:
                     proposal = await self._find(intent)
@@ -602,7 +613,9 @@ class LiveAgent:
                     await self._notice("I waited for you to finish speaking, so nothing was sent.")
                     return
                 reason = ticket.reason
-            if found or not intent.target:
+            if self.switched_since(speech):
+                await self._notice("The app in front changed. Nothing was sent. Please ask again.")
+            elif found or not intent.target:
                 await self._notice("The screen changed before I could do that. Nothing was sent. Please ask again.")
             elif reason in (c.Reason.TARGET_CHANGED, c.Reason.EXPIRED):
                 await self._notice("The window changed while you were speaking. Please ask again.")
@@ -1219,12 +1232,11 @@ class LiveAgent:
                 t = await s.start(text)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
-            if self.fast:  # a correction ends the turn, not the delegated task or the note about it
-                self._watch(self._watch_delegate(t["task_id"]))
-            else:
-                watcher = asyncio.create_task(self._watch_delegate(t["task_id"]))
-                self.tasks.add(watcher)
-                watcher.add_done_callback(self.tasks.discard)
+            self.delegate = self._watch(self._watch_delegate(t["task_id"]))
+            self.delegate.add_done_callback(self.tasks.discard)
+            if not self.fast:  # there an interruption ends the delegated task too. With fast commands only a stop does
+                self.watchers.discard(self.delegate)
+                self.tasks.add(self.delegate)
             return {"ok": True, "task_id": t["task_id"], "state": t["state"], "note": "the planner is working; you will get a note when it ends"}
         if op == "add":
             t = s.tasks.add(text)

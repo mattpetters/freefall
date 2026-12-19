@@ -135,6 +135,8 @@ class Config:
     live_playback: bool = False  # needs live_timeline and live_playback_app
     live_playback_app: str = ""  # bundle id: the one app whose sound may be heard
     live_observer: bool = False  # needs live_timeline
+    live_observer_url: str = ""  # its model server on this Mac. No url or no model: no observer
+    live_observer_model: str = ""
 
     # storage
     runs_dir: str = "runs"
