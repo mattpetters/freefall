@@ -324,7 +324,8 @@ PLANNER = [
     "Which files were changed recently?", "Did the light turn red just now?", "Did the light turn red just a few seconds ago?",
     "Tell me when the download finishes and then open it.", "Tell me when the light turns red and click Save.",
     "Tell me when the light turns red. Then click Save.", "Tell me when the light turns red. Click Save.",
-    "Tell me when the light turns red, click Save.", "Watch for the dialog and click OK.",
+    "Tell me when the light turns red: click Save.", "Tell me when the download finishes - open it",
+    "Tell me when the download finishes — click Save", "Tell me when the light turns red, click Save.", "Watch for the dialog and click OK.",
     "Tell me when the light is red and green.", "Cancel the watch order on Amazon.", "Stop listening to the music.",
     "Stop watching the video and close the tab.", "Stop watching and click Save.", "Stop watching the video.",
     "Stop watching for the light and click Save.",
@@ -626,6 +627,7 @@ def test_the_trace_names_the_route_and_holds_no_words(play):
     ("Can you notify me when my download finishes?", "my download finishes"),
     ("Mark it when the music gets louder", "the music gets louder"),
     ("tell me when the light turns red, please", "the light turns red, please"),
+    ("tell me when the clock shows 5:30", "the clock shows 5:30"),
     ("watch for a red light", "a red light"),
     ("Listen for a bell.", "a bell"),
 ])

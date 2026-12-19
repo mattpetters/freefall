@@ -45,7 +45,7 @@ Rules:
 
 - One look shows one second. A statement about change, comparison, count or order ("the music gets louder", "the light
   blinks three times") gets weak answers: wrong ones, or none. Freefall does not warn about this.
-- A sentence with "and", "then", a comma or a second sentence never starts or ends a request. It may hold a second step that only
+- A sentence with "and", "then", a comma, a colon, a dash or a second sentence never starts or ends a request. It may hold a second step that only
   the planner can do. So "tell me when the light is red and green" is not watched. Only ", please" may follow.
 - "Tell me when the meeting is" and "tell me when you're done" also start a request, although they mean something else. The text on
   the screen shows what Freefall watches for. Say "stop watching" to end it.
