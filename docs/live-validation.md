@@ -128,7 +128,8 @@ has not been done. It needs the `transient` family with `live_fast_commands` and
   often the app notices a change only with its next heartbeat
 - speech-to-text that hears a lone "Mark."
 - a planner model that reads a picture of at most 640 pixels on its long side
-- how often a normal, busy screen leads to a question instead of an answer
+- how often a question about a past moment is answered wrongly (the limits are in `docs/live-contracts.md`)
+- how often such a question is refused, so that Freefall asks instead of answering, also on a normal, busy screen
 
 ## Not verified
 

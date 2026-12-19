@@ -271,16 +271,19 @@ what was said, in memory only. It answers requests about the moment when the use
   be anywhere in it, so the uncertainty grows by half the utterance.
 - `Timeline.shown` gives the picture that was on screen then. Between two equal sightings it counts as unchanged.
   Before a different one, it counts only if the new picture came more than 250 ms after the moment, plus the
-  uncertainty, and the app could see the change: it reported one, all differences are inside `changed_rect`, and each
-  part differs enough in the app's brightness (more than 6 of 255). The app compares brightness at a grid of points. It
+  uncertainty, and the app seems to have seen the change: it reported one, all differences are inside `changed_rect`,
+  and the brain finds no part that is too faint in the app's brightness (a step of 6 of 255 or less). The app compares brightness at a grid of points. It
   misses a change from red to an equally bright green, or a very small one, and sends it up to a second late, with a
-  heartbeat or with another change. If the brain finds such a part, Freefall asks. It also asks while there is no next
-  sighting. Colorful changes of a large area often have such a part, so they lead to more questions.
+  heartbeat or with another change. If the brain finds such a part, Freefall asks. It does not find every one (limit 2).
+  It also asks while there is no next sighting. Colorful changes of a large area often have such a part, so they lead to more questions.
 - Three limits remain, and in each the answer can be wrong:
   1. A change that the app misses and that is undone before the next sighting leaves no trace.
   2. `changed_rect` is one box around everything that the app noticed. A small bright detail between the app's sample
      points (about 5 pixels apart), or a faint change within about 8 pixels of a noticed one, can be inside it and
-     still have come up to a second earlier. The brain cannot tell.
+     still have come up to a second earlier. The same holds for a small shape (about 12 to 16 pixels) that changes
+     colour at equal brightness: JPEG colour bleed can make it look noticed. In a review test with random colours of
+     equal brightness, about 11 of 656 such cases were dated wrongly. A very slow fade inside such a box is dated
+     wrongly too, because the app compares captured frames and the brain compares sent ones. The brain cannot tell.
   3. A client that sends fewer than 4 frames a second must say so first, because nothing reports the rate today.
 - Freefall asks, and sends nothing, if the words were not heard or were heard twice, if the screen changed around that
   moment, if frames are missing or were held by the privacy guard, if the moment is too old, or if the element is not on
