@@ -349,12 +349,12 @@ def test_drive_releases_the_app_after_a_click(live):
     assert app.of("live.restoreFocus")
 
 
-@finding(9, "marks wait for 800 ms of silence, above the 500 ms median target")
 def test_a_mark_can_meet_the_latency_target(live):
     seen = []
 
     async def scenario(app):
-        await app.say("circle the Save button")
+        await phrase(app, "circle the Save button")  # in pieces, so the pause can be decoded as it happens
+        await app.idle()
         seen.append(app.backend.stream.endpoints[-1].silence_ms)
 
     if not live(scenario).of("ink.draw"):

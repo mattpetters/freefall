@@ -1,7 +1,7 @@
 # Live validation, checkpoint I1
 
 Independent check of fast commands (the local path that runs simple spoken requests without the
-planner). Revision under test: `88cef34`, except rows marked as fixed or partly fixed. This page holds the offline results and the plan for the
+planner). Revision under test: `88cef34`, except rows marked as fixed. This page holds the offline results and the plan for the
 measured run.
 
 > **The gate run has not been done.** Everything below comes from offline tests with fakes and from
@@ -29,7 +29,7 @@ until its marker is removed. Evidence is from fakes unless the row says otherwis
 | 6 | The app does not confirm a click of the planner. The planner may click again in the same turn | `tool_act` refuses once (`reconcile`), which also forgets the open action | I |
 | 7 | The user takes the mouse while the planner thinks or a confirmation is open. The brain is not told, so the later action still runs | the app reports a takeover only while a command is in flight (`agentBusy`) | I, H |
 | 8 | After a fast click in Drive the app keeps that application pinned | `live.bindFrame` pins it and the fast path never sends `live.restoreFocus`. From the Swift source: later commands without their own bind, such as a delegated task in another app, get `focus_changed`. That effect was read, not run | I |
-| 9 | **Partly fixed, test still fails.** A mark that ends in "button", "link", "field" or "checkbox" closes after 300 ms. Clicks and other marks keep 800 ms. If the user goes on after such a mark, the first mark stays on screen for up to 12 s | the test feeds its second of silence in one burst, so no decode can run during the pause (a scroll also measures 800 ms that way). Fed in pieces, the mark closes at 320 ms in a fake-recognizer run. Removing a mark after a correction needs a change in `live/agent.py` | C, coordinator |
+| 9 | **Fixed for marks that close early.** A mark that ends in "button", "link", "field" or "checkbox" closes after 300 ms. Other marks (for example "circle Save") still wait 800 ms, as clicks do, so the gate's median under 500 ms is only possible for marks that close early. If the user goes on after an early mark and changes the target, the first mark stays on screen for up to 12 s (backlog L4) | only scroll-like commands had the 300 ms wait. The test now sends the sentence in pieces, so the pause can be decoded as it happens | C, coordinator |
 | 10 | With `log_sessions` on, `<runs_dir>/<session>.jsonl` keeps the text of a delegated task. The Live trace itself is clean | older session log, documented as private | I |
 
 BP-12 takes findings 3, 4, 5 and 9. BP-13 takes 1, 2, 6 and 8. Nobody has 7 and 10 yet.
