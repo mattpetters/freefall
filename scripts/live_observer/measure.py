@@ -3,7 +3,9 @@
 All media is synthetic: colored panels and tones. Nothing is captured, no input
 is sent, and only numbers are printed. Run it from Freefall's own environment:
 
-    .venv/bin/python scripts/live_observer/measure.py --model DIR/model --pid PID
+    .venv/bin/python scripts/live_observer/measure.py --model MODEL --frames-only --pid PID
+
+The key is read from ATOMIC_API_KEY, if the server needs one. It is not printed.
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ import collections
 import io
 import json
 import math
+import os
 import random
 import re
 import statistics
@@ -24,8 +27,9 @@ import httpx
 from PIL import Image, ImageDraw
 
 from freefall.live import contracts as c
-from freefall.live.observer import LoopbackTransport, Observer
+from freefall.live.observer import LoopbackTransport, Observer, ObserverError
 
+KEY = os.environ.get("ATOMIC_API_KEY")
 COLORS = {"red": "#d02020", "blue": "#2040d0", "green": "#20a040", "yellow": "#e8d020"}
 PANEL = "What color is the large square?"
 
@@ -66,7 +70,7 @@ def p(values, q):
 async def trial(args, question, choices, seconds, frame_at, *, fps=1, sound_at=None):
     """Play `seconds` of media in real time. Returns [(frame number, span, observation)]."""
     clock = Clock()
-    obs = Observer(LoopbackTransport(args.url, args.model), clock, "s_measure", question, choices,
+    obs = Observer(LoopbackTransport(args.url, args.model, KEY), clock, "s_measure", question, choices,
                    audio=c.Source.PLAYBACK if sound_at else None, timeout_s=args.timeout)
     got = []
 
@@ -115,11 +119,13 @@ def frame_us(e, fps=1):
 
 async def planner_ms(args, count=10):
     times = []
-    async with httpx.AsyncClient(base_url=args.planner_url, trust_env=False, timeout=60) as http:
+    headers = {"Authorization": f"Bearer {KEY}"} if KEY else None
+    async with httpx.AsyncClient(base_url=args.url, headers=headers, trust_env=False, timeout=60) as http:
         for n in range(count):
             t = time.monotonic()
-            r = await http.post("/v1/chat/completions", json={
+            r = await http.post("/chat/completions", json={
                 "model": args.planner_model, "temperature": 0, "max_tokens": 48,
+                "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [{"role": "user", "content": f"Trial {n}. List eight fruits."}]})
             r.raise_for_status()
             times.append((time.monotonic() - t) * 1000)
@@ -137,16 +143,20 @@ async def main(args):
     n = args.seconds
     result = {"model": args.model.rsplit("/", 1)[-1]}
     started = time.monotonic()
-    async with httpx.AsyncClient(base_url=args.url, trust_env=False, timeout=5) as http:
-        while True:
-            try:
-                if (await http.get("/health")).json().get("model_ready"):
-                    break
-            except (httpx.TransportError, ValueError):
-                pass
+    transport = LoopbackTransport(args.url, args.model, KEY)
+    while True:
+        try:
+            await asyncio.wait_for(transport.check_local(), 5)
+            break
+        except (httpx.TransportError, TimeoutError, ObserverError) as err:
             if time.monotonic() - started > 300:
-                raise SystemExit("the model server was not ready after 300 s")
-            await asyncio.sleep(0.25)
+                raise SystemExit(f"the model was not ready after 300 s: {err}") from None
+        await asyncio.sleep(0.25)
+    if args.planner_model:  # a cloud planner would cost money and measure nothing
+        planner = LoopbackTransport(args.url, args.planner_model, KEY)
+        await planner.check_local()
+        await planner.close()
+    await transport.close()
     # Counts from when this script started: start it together with the server.
     result["wait_until_ready_s"] = round(time.monotonic() - started, 1)
 
@@ -156,11 +166,12 @@ async def main(args):
     result["color"] = score(await trial(args, PANEL, list(COLORS), n, lambda us: colors[us // 1_000_000]), n,
                             lambda e: colors[frame_us(e) // 1_000_000])
 
-    sounds = [rng.random() < 0.5 for _ in range(n)]
-    result["sound"] = score(
-        await trial(args, "Does the audio contain a tone, or is it silence?", ["tone", "silence"], n,
-                    lambda us: "blue", sound_at=lambda us: sounds[us // 1_000_000]), n,
-        lambda e: "tone" if sounds[e.header.span.end_us // 1_000_000 - 1] else "silence")
+    if not args.frames_only:
+        sounds = [rng.random() < 0.5 for _ in range(n)]
+        result["sound"] = score(
+            await trial(args, "Does the audio contain a tone, or is it silence?", ["tone", "silence"], n,
+                        lambda us: "blue", sound_at=lambda us: sounds[us // 1_000_000]), n,
+            lambda e: "tone" if sounds[e.header.span.end_us // 1_000_000 - 1] else "silence")
 
     flashes = [s * 1_000_000 + rng.randrange(800_000) for s in range(n)]
     red = lambda us: any(f <= us < f + 200_000 for f in flashes)  # noqa: E731
@@ -171,7 +182,7 @@ async def main(args):
     if args.pid:
         result["server_memory"] = footprint(args.pid)
     print(json.dumps(result, indent=2), flush=True)  # before the planner, which may fail
-    if args.planner_url:
+    if args.planner_model:
         alone = await planner_ms(args)
         busy = asyncio.create_task(trial(args, PANEL, list(COLORS), 600, lambda us: "red"))
         await asyncio.sleep(2)
@@ -185,11 +196,11 @@ async def main(args):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--url", default="http://127.0.0.1:18791")
-    ap.add_argument("--model", required=True, help="the path given to the server")
+    ap.add_argument("--url", default="http://127.0.0.1:1339/v1")
+    ap.add_argument("--model", required=True, help="its name in the server's /v1/models")
+    ap.add_argument("--frames-only", action="store_true", help="skip the sound trial, for a model without audio")
     ap.add_argument("--pid", type=int, help="model server process, to read its peak memory")
     ap.add_argument("--seconds", type=int, default=30, help="length of each trial")
     ap.add_argument("--timeout", type=float, default=2.5)
-    ap.add_argument("--planner-url", help="loopback planner, to measure contention")
-    ap.add_argument("--planner-model")
+    ap.add_argument("--planner-model", help="a planner on the same server, to measure how much the observer slows it")
     asyncio.run(main(ap.parse_args()))

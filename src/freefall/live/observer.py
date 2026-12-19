@@ -25,7 +25,7 @@ from typing import AsyncIterator, Callable, Iterable, Protocol
 
 import httpx
 
-from ..config import is_loopback
+from ..config import Config, is_loopback, split_spec
 from .base import resample_pcm16
 from .contracts import (
     OBSERVER,
@@ -53,7 +53,7 @@ CLOCK_JUMP_US = 200_000
 MAX_JPEG = 4_000_000
 MAX_REPLY = 256_000
 UNKNOWN = "unknown"
-SPECIAL = re.compile(r"<\|[a-z_]{1,32}\|>")  # MiniCPM-o ends answers with <|tts_eos|>
+SPECIAL = re.compile(r"<\|[a-z_]{1,32}\|>")  # such as the <|tts_eos|> that ends MiniCPM-o answers
 _BASES = list(Basis)  # best first
 
 Observation = Evidence | Abstention | Loss
@@ -110,16 +110,45 @@ class ReplayTransport:
 
 
 class LoopbackTransport:
-    """An OpenAI-style chat server on this Mac, such as scripts/live_observer."""
+    """An OpenAI-style chat server on this Mac. `url` includes its /v1."""
 
-    def __init__(self, url: str, model: str) -> None:
+    def __init__(self, url: str, model: str, key: str | None = None) -> None:
         if not url.startswith("http://") or not is_loopback(url):
             raise ValueError("the observer only talks to an http:// server on this Mac")
         self.model = model
         # No redirects and no proxy from the environment: media must not leave.
-        self.http = httpx.AsyncClient(base_url=url.rstrip("/"), follow_redirects=False, trust_env=False, timeout=None)
+        self.http = httpx.AsyncClient(base_url=url.rstrip("/"), follow_redirects=False, trust_env=False, timeout=None,
+                                      headers={"Authorization": f"Bearer {key}"} if key else None)
+
+    async def _call(self, method: str, path: str, body: dict | None = None):
+        raw = bytearray()
+        async with self.http.stream(method, path, json=body) as response:
+            if response.status_code != 200:
+                raise ObserverError(f"model server answered HTTP {response.status_code}")
+            async for chunk in response.aiter_bytes():
+                raw += chunk
+                if len(raw) > MAX_REPLY:
+                    raise ObserverError("model server reply is too large")
+        try:
+            return json.loads(raw)
+        except (ValueError, RecursionError):
+            raise ObserverError("model server reply is malformed") from None
+
+    async def check_local(self) -> None:
+        """Raise unless the server itself runs the model.
+
+        Atomic Server can pass a model name on to a cloud provider. It lists
+        those as owned by "remote", and may pass on names it does not list.
+        """
+        try:
+            owners = [m.get("owned_by") for m in (await self._call("GET", "/models"))["data"] if m["id"] == self.model]
+        except (KeyError, TypeError, AttributeError):
+            raise ObserverError("model list is malformed") from None
+        if not owners or "remote" in owners:
+            raise ObserverError("the model is not loaded on this Mac")
 
     async def ask(self, window: Window, system: str, question: str) -> Reply:
+        await self.check_local()  # every time: the server's routes can change
         image = base64.b64encode(window.jpeg).decode()
         content: list[dict] = [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}}]
         if window.pcm:
@@ -128,24 +157,18 @@ class LoopbackTransport:
         content.append({"type": "text", "text": question})
         body = {
             "model": self.model, "temperature": 0, "max_tokens": 24, "logprobs": True, "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},  # thinking would use up max_tokens
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
         }
-        raw = bytearray()
-        async with self.http.stream("POST", "/v1/chat/completions", json=body) as response:
-            if response.status_code != 200:
-                raise ObserverError(f"model server answered HTTP {response.status_code}")
-            async for chunk in response.aiter_bytes():
-                raw += chunk
-                if len(raw) > MAX_REPLY:
-                    raise ObserverError("model server reply is too large")
+        reply = await self._call("POST", "/chat/completions", body)
         try:
-            choice = json.loads(raw)["choices"][0]
+            choice = reply["choices"][0]
             text = choice["message"]["content"]
             total = math.fsum(token["logprob"] for token in choice["logprobs"]["content"])
             if not isinstance(text, str) or not math.isfinite(total) or not choice["logprobs"]["content"]:
                 raise ValueError
             return Reply(text, min(1.0, math.exp(min(0.0, total))))
-        except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+        except (ValueError, KeyError, IndexError, TypeError):
             raise ObserverError("model server reply is malformed") from None
 
     async def close(self) -> None:
@@ -399,9 +422,13 @@ class Observer:
         await self.transport.close()
 
 
-def create(settings, url: str, model: str, clock: Clock, session: str, question: str, choices: Iterable[str],
+def create(settings, spec: str, config: Config, clock: Clock, session: str, question: str, choices: Iterable[str],
            **kw) -> Observer | None:
-    """The observer, or None unless `live_observer` and `live_timeline` are both on."""
-    if not effective_settings(settings)[OBSERVER]:
+    """The observer, or None unless `live_observer` and `live_timeline` are both on
+    and `spec` names a model, such as "atomic:MODEL". The address and key are the
+    ones `config` has for that server. Raises ValueError if it is not on this Mac."""
+    vendor, model = split_spec(spec)
+    if not effective_settings(settings)[OBSERVER] or not model:
         return None
-    return Observer(LoopbackTransport(url, model), clock, session, question, choices, **kw)
+    transport = LoopbackTransport(config.base_url(vendor), model, config.api_key(vendor))
+    return Observer(transport, clock, session, question, choices, **kw)
