@@ -22,6 +22,7 @@ public enum EventType {
     public static let liveState = "live.state"
     public static let liveTranscript = "live.transcript"
     public static let liveActivity = "live.activity"
+    public static let liveDispatch = "live.dispatch"
     public static let axQuery = "ax.query"
     public static let sessionCreated = "session.created"
     public static let labelUpdated = "computer.label.updated"
@@ -162,6 +163,41 @@ public struct LiveActivity: Codable, Equatable, Sendable {
     public var who: String  // user | agent
     public var active: Bool
     public var interrupted: Bool?
+}
+
+/// `live.dispatch`: which request of the Live session may act. A nil generation ends the rule.
+public struct LiveDispatch: Codable, Equatable, Sendable {
+    public var generation: Int?
+    public var paused: Bool
+    public init(generation: Int?, paused: Bool) {
+        self.generation = generation
+        self.paused = paused
+    }
+}
+
+/// The last check before input, read on the input queue itself. The main thread moves it
+/// on when the user stops, takes over or corrects, so work that is already queued is refused.
+public final class DispatchFence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = UUID()
+    private var live: LiveDispatch?
+
+    public init() {}
+
+    public var ticket: UUID { lock.withLock { current } }
+    /// Everything that holds an older ticket is dead.
+    public func invalidate() { lock.withLock { current = UUID() } }
+    public func update(_ state: LiveDispatch?) { lock.withLock { live = state?.generation == nil ? nil : state } }
+
+    /// Why this command must not run now, or nil. `generation` is set on Live commands only.
+    public func refusal(ticket: UUID, generation: Int?) -> String? {
+        lock.withLock {
+            if ticket != current { return "superseded" }
+            guard let generation else { return nil }
+            guard let live, live.generation == generation else { return "superseded" }
+            return live.paused ? "paused" : nil
+        }
+    }
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {
@@ -381,7 +417,11 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// Newest frame seq the model had seen when it wrote this line.
     public var frame_seq: UInt32?
     public var element: ElementRef?
-    public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil) {
+    /// The Live request this command belongs to (`LiveDispatch`). Such a command always gets a result.
+    public var live_generation: Int?
+    public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
+                liveGeneration: Int? = nil) {
+        self.live_generation = liveGeneration
         self.cmd_id = cmdID
         self.line = line
         self.frame_seq = frameSeq
@@ -491,5 +531,6 @@ public enum Freefall {
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"
-    public static let capabilities = ["ax.query", "ax.elements", "live", "voice.out", "sound.cues", "live.focus", "live.window", "live.refreshCapture", "live.bindFrame"]
+    public static let capabilities = ["ax.query", "ax.elements", "live", "voice.out", "sound.cues", "live.focus", "live.window", "live.refreshCapture", "live.bindFrame",
+                                      "live.settings.v1", "live.dispatchFence.v1"]
 }
