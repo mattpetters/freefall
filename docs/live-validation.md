@@ -2,7 +2,11 @@
 
 Independent check of fast commands (the local path that runs simple spoken requests without the
 planner). Revision under test: `88cef34`. This page holds the offline results and the plan for the
-measured run. **No real model, app, microphone or screen has been used yet.**
+measured run.
+
+> **The gate run has not been done.** Everything below comes from offline tests with fakes and from
+> reading the code. No real model, app, microphone or screen was used. The I1 numbers for speed and
+> correctness do not exist yet. [What the run needs](#what-the-run-needs) is listed below.
 
 ## Recommendation
 
@@ -27,6 +31,8 @@ until its marker is removed. Evidence is from fakes unless the row says otherwis
 | 8 | After a fast click in Drive the app keeps that application pinned | `live.bindFrame` pins it and the fast path never sends `live.restoreFocus`. From the Swift source: later commands without their own bind, such as a delegated task in another app, get `focus_changed`. That effect was read, not run | I |
 | 9 | A mark or click waits for 800 ms of silence before anything starts | only scroll-like commands get the 300 ms wait. The target for marks (median under 500 ms) cannot be met | C, coordinator |
 | 10 | With `log_sessions` on, `<runs_dir>/<session>.jsonl` keeps the text of a delegated task. The Live trace itself is clean | older session log, documented as private | I |
+
+BP-12 takes findings 3, 4, 5 and 9. BP-13 takes 1, 2, 6 and 8. Nobody has 7 and 10 yet.
 
 Two behaviors are safe but easy to misunderstand. After lost audio or a takeover, a command spoken
 within the next 800 ms is dropped, and the user is not told. A cut sentence that ends in "no stop"
@@ -62,7 +68,25 @@ and the cancelled task cover the same case, so these tests do not prove that che
 - The planner model has changed since the BP-2 baseline, so those numbers are no baseline for this run.
   Both arms must run again, on one revision, with only `live_fast_commands` different.
 
-## Measured run
+## What the run needs
+
+| Need | State on 2026-12-19 |
+|---|---|
+| The coordinator's exclusive measurement slot, and no other model work | not given |
+| Planner: `Qwen4-35B-A3B-Uncensored-Q8_0` in Atomic Server, `http://127.0.0.1:1339/v1` | not installed yet. The model ID and the `enable_thinking` option are unverified there |
+| The API key of that server, in `FREEFALL_CUSTOM_API_KEY` and never in a config file | not set |
+| Risk and addressee checks: `clef-flash` on port 8642 | must be started |
+| Speech-to-text: `parakeet-tdt-0.6b-v3` on port 3600 | must be started. It is a server of its own, so ask first |
+| Kokoro on port 8880, for new speech clips | needed once per new sentence |
+| An unlocked screen, with Accessibility and Screen Recording for the terminal | check first |
+| Two configs that differ only in `live_fast_commands` (`off.toml`, `on.toml`) | written, kept outside the repository |
+| A person to see that marks appear, and for a short microphone pass | to arrange |
+| A decision on `AppState.forceOff`: a test build has the bundle ID of the installed app, so it shares its settings | open |
+
+Estimated from about 22 s for each trial in the BP-2 baseline: speech check 7 minutes, smoke run (36 trials)
+13 minutes, adversarial run (24 trials) 9 minutes, full run (360 trials) 2.2 hours.
+
+## Commands
 
 `make test` without a `.venv` starts `scripts/install.sh`, which rewrites the app's
 `~/Library/Application Support/Freefall/brain.json`. Create `.venv` first.
