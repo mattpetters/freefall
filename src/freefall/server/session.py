@@ -7,6 +7,7 @@ import re
 import struct
 import sys
 import uuid
+import zlib
 from dataclasses import asdict
 from io import BytesIO
 from pathlib import Path
@@ -21,7 +22,7 @@ from ..config import live_report, live_request
 from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..tasks import TaskStore
-from ..elements import ElementStore
+from ..elements import ElementStore, window_number
 from ..live import contracts as c
 from ..live.targets import Snapshot
 from ..live.trace import TraceWriter
@@ -102,6 +103,7 @@ class Session:
         self.frame_guard = None  # optional per-frame privacy check (privacy.FrameGuard)
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
+        self.window_id = None  # the front window in the last answer that named one, see front_window
         self.elements = ElementStore()  # accessibility element tables (ax.elements)
         self.guard_refresh = None
         self.guard_stopped = False
@@ -284,7 +286,10 @@ class Session:
         """What accessibility says about the screen in `ref` (targets.Look)."""
         if self.target_app and "ax.elements" in self.capabilities:
             table = await self.elements.wait_for(ref.header.seq, ref.width, ref.height)
-            return Snapshot.of_table(ref, None, table)
+            window = table and table.window_id
+            if table and window is None and "ax.query" in self.capabilities and await self.ax_query() is not None:
+                window = self.window_id  # an older client names its windows only here
+            return Snapshot.of_table(ref, window, table)
         if "ax.query" not in self.capabilities:
             return Snapshot(ref, None, None)
         els = await self.ax_query()
@@ -293,7 +298,7 @@ class Session:
         if els is None or new is None or (new.geometry_rev, new.target_rev) != (ref.geometry_rev, ref.target_rev) or (
                 self.ax_frame not in (None, [ref.width, ref.height])):
             return None
-        return Snapshot(ref, None, els, truncated=len(els) >= AX_LIMIT)
+        return Snapshot(ref, self.window_id, els, truncated=len(els) >= AX_LIMIT)
 
     async def reconcile(self, timeout=1.0):
         """Wait for the results of Live input that was interrupted after it was sent.
@@ -466,6 +471,8 @@ class Session:
                 if not self.target_app or self.local:
                     raise ValueError("element tables need a client with a target app")
                 self.elements.receive(d)
+                if (window := window_number(d)) is not None:
+                    self.window_id = window
                 if self.live is not None:
                     self.live.saw_elements(self.elements.latest)
             case "task.activate" | "task.dismiss" | "task.finish":
@@ -672,9 +679,23 @@ class Session:
         wins = reply.get("windows")
         self.ax_windows = [r for r in wins if isinstance(r, list)] if isinstance(wins, list) else []
         self.ax_frame = reply.get("frame")
+        self.window_id = self.front_window(reply)
         if self.frame_guard is not None:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
         return [e for e in reply.get("elements", []) if isinstance(e, dict)]
+
+    def front_window(self, reply):
+        """Which window of the app is in front? 0: nobody can say, so no click may rely on it.
+
+        An older client sends no number, only rectangles, front to back. The front one then stands
+        for its window, unless another window has the same place. Two windows that take turns in one
+        place, such as tabs, look the same to that."""
+        if (n := window_number(reply)) is not None:
+            return n
+        rects = self.ax_windows
+        if not rects or rects.count(rects[0]) > 1:
+            return 0
+        return zlib.crc32(json.dumps(rects[0]).encode())
 
     async def refresh_guard(self):
         """Fetch window rects for the client's newest frame size; the guard

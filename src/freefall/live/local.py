@@ -32,6 +32,7 @@ from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
 from . import cues
 from .base import LiveEvent, Usage, resample_pcm16
+from .fast_commands import normalize
 from .speech import LocalSpeechStream
 from .trace import Outcome, TraceKind
 
@@ -43,6 +44,25 @@ LOCAL_NOTE = """\nYour final reply is shown as a caption: one short plain senten
 For a request to show a list in an app, verify the workspace or project and the requested ordering
 from the screen. Navigate using visible controls. Leave the results visible and do not edit records.
 Opening the app alone does not complete a request to show specific results."""
+
+
+_LEAD = r"(?:(?:oh|hey|um|uh|hmm|ok|okay|please|sorry|and|but|free ?fall) )*"
+_BACK = (r"(?:no|nope|wait|hold on|hang on|actually|stop|halt|abort|cancel|never ?mind|forget (?:it|that)|dont|do not"
+         r"|not (?:that|this|it|now|yet))")
+_DO = (r"(?:click|tap|press|push|hit|select|choose|pick|mark|highlight|circle|point|scroll|open|close|launch|type|send"
+       r"|delete|save|submit|use|drag|switch|show|find|go(?! ahead))\b")
+_CORRECTION = re.compile(
+    rf"{_LEAD}(?:{_BACK}(?: {_BACK})*(?: (?:do|it|that|this|one|now|please|thanks|thank you|a (?:second|moment|minute)))*"
+    rf"|(?:{_BACK} )*(?:dont|do not|never|not) (?:do\b|{_DO}).*"
+    rf"|(?:{_BACK} )+(?:{_DO}.*|(?:the|that|this) .*\b(?:one|button|link|tab|window|field|menu)"
+    r"|i (?:said|meant) .*|(?:(?:thats|its|that is|it is) )?(?:the )?wrong\b.*)"
+    rf"|i (?:said|meant) {_DO}.*|{_DO}.* instead)")
+
+
+def corrects(text: str) -> bool:
+    """Does it sound like taking back an action: "No, click Delete", "Don't click Save", "not that one"?
+    Only asked about speech that was rejected, to end work. It never starts any."""
+    return _CORRECTION.fullmatch(normalize(text)) is not None
 
 
 class LocalLiveBackend:
@@ -99,6 +119,7 @@ class LocalLiveBackend:
         self.turn_generation: int | None = None
         self.doubtful: deque[str] = deque(maxlen=8)  # accepted only for the router to review
         self.trace = lambda *args, **fields: None  # Session.trace, when there is one
+        self.on_retract = lambda: None  # LiveAgent: rejected speech took the waiting action back
 
     @property
     def current(self) -> int:
@@ -112,7 +133,7 @@ class LocalLiveBackend:
 
     def start_stream(self, clock, session: str, busy) -> LocalSpeechStream:
         self.generation += 1
-        self.stream = LocalSpeechStream(self.stt, clock, session, self._directed, busy, generation=self.generation)
+        self.stream = LocalSpeechStream(self.stt, clock, session, self._accepts, busy, generation=self.generation)
         return self.stream
 
     async def stop_stream(self) -> None:
@@ -258,6 +279,15 @@ class LocalLiveBackend:
             print(f"Live speech skipped: {type(exc).__name__}", file=sys.stderr, flush=True)
             await self.q.put(LiveEvent("error", text="Local speech filter unavailable. Voice command skipped."))
             return False
+
+    async def _accepts(self, text: str) -> bool:
+        """The addressee check for the stream. Speech it rejects asks for nothing, but it may still
+        take back the action that waits: a wrong "no" costs a repeat, a missed one a wrong click."""
+        before = self.current
+        accepted = await self._directed(text)
+        if not accepted and self.current == before and corrects(text):
+            self.on_retract()
+        return accepted
 
     def disarm(self, notice=""):
         if self.cue_timer:
@@ -541,6 +571,8 @@ class LocalLiveBackend:
         try:
             return await asyncio.wait_for(fut, 90)
         except TimeoutError:
+            if self.stream and fn.get("name") == "act":  # it may still happen, so this turn must not try again
+                return {"ok": False, "error": "That took too long. Check the screen before you ask again.", "terminal": True}
             return {"ok": False, "error": "tool timed out"}
         finally:
             self.pending.pop(cid, None)
