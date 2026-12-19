@@ -18,7 +18,7 @@ from freefall.live import observer as ob
 from freefall.live.observer import LoopbackTransport, Observer, ObserverError, ReplayTransport, Reply
 
 JPEG = b"\xff\xd8synthetic"
-RED, BLUE = Reply("red", 0.9), Reply("Blue.", 0.9)
+RED, BLUE = Reply("red", 0.9), Reply("Blue.<|tts_eos|>", 0.9)
 
 
 def head(source, seq, start, end=None, session="s_1"):
@@ -190,6 +190,8 @@ def test_one_hertz_misses_a_short_flash_and_the_evidence_shows_it():
     (RuntimeError("x"), c.Reason.ERROR),
     (Reply("click the red button", 1.0), c.Reason.ERROR),
     (Reply("Unknown", 1.0), c.Reason.LOW_CONFIDENCE),
+    (Reply("red<|tts_eos|><|im_end|>", 0.3), c.Reason.LOW_CONFIDENCE),
+    (Reply("<|im_start|>purple", 1.0), c.Reason.ERROR),
     (Reply("red", 0.3), c.Reason.LOW_CONFIDENCE),
     (Reply("red", math.nan), c.Reason.LOW_CONFIDENCE),
 ])
