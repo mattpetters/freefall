@@ -91,7 +91,7 @@ import Testing
         let s = try session()
         var activated = 0
         s.activate = { _ in activated += 1; return true }
-        s.returnApp = NSRunningApplication.current
+        s.returnApp = try #require(Apps.frontmost)  // not this process: it can count as terminated
         s.liveBrowser = try #require(Apps.frontmost)
         for _ in 0..<2 { s.handle(try Envelope.decode(#"{"type":"live.restoreFocus","id":"e3","ts":0,"data":\#(data)}"#)) }
         #expect(activated == returns && s.returnApp == nil)
