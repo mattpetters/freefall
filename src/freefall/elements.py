@@ -45,6 +45,14 @@ def _int(v: Any) -> int | None:
     return v if type(v) is int and -(2**31) <= v < 2**31 else None
 
 
+def window_number(data: dict) -> int | None:
+    """The front window in `ax.result` or `ax.elements`. 0: the client cannot say which one it is.
+    None: an older client, which sends no number."""
+    if "window_id" not in data:
+        return None
+    return max(0, _int(data["window_id"]) or 0)
+
+
 @dataclass
 class ElementTable:
     table: str  # the client's id for this table; element commands carry it back
@@ -53,6 +61,7 @@ class ElementTable:
     height: int
     elements: dict[int, dict]
     truncated: bool = False
+    window_id: int | None = None  # see window_number
     t: float = field(default_factory=time.monotonic)
 
     def get(self, n: int) -> dict | None:
@@ -139,7 +148,7 @@ def parse_table(data: dict) -> ElementTable:
         if len(out) >= MAX_ELEMENTS:
             break
     capped = len(out) >= MAX_ELEMENTS and len(els) > len(out)
-    return ElementTable(table, seq, w, h, out, truncated=data.get("truncated") is True or capped)
+    return ElementTable(table, seq, w, h, out, truncated=data.get("truncated") is True or capped, window_id=window_number(data))
 
 
 class ElementStore:
@@ -163,6 +172,7 @@ class ElementStore:
             t, seq, frame = self.latest, data.get("frame_seq"), data.get("frame")
             if t is not None and data.get("table") == t.table and _int(seq) is not None and frame == [t.width, t.height]:
                 t.frame_seq = max(t.frame_seq, seq)
+                t.window_id = window_number(data)  # the same elements can now be in another window
                 self.received += 1
                 self._changed.set()
             return

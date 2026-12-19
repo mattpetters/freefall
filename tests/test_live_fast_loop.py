@@ -16,7 +16,7 @@ from freefall.config import Config
 from freefall.decide.base import Answer
 from freefall.live import contracts as c
 from freefall.live.base import LiveEvent
-from freefall.live.local import LocalLiveBackend
+from freefall.live.local import LocalLiveBackend, corrects
 from freefall.live.trace import read_trace
 from freefall.server.session import HEADER, Session
 from test_live import silence, tone
@@ -687,6 +687,231 @@ def test_switching_off_drops_an_open_question(live):
         assert app.backend.pending_question() == ""
 
     live(scenario)
+
+
+# ------------------------------------------------------------------ which window
+def in_windows(app, *rects, **extra):
+    """From now on the app reports these windows, front to back."""
+    answer = app.answer
+
+    async def windows(kind, d):
+        if kind == "ax.query":
+            await app.tell("ax.result", query_id=d["query_id"], elements=app.elements, frame=[640, 400],
+                           windows=[list(r) for r in rects], **extra)
+        else:
+            await answer(kind, d)
+    app.answer = windows
+
+
+FULL, SMALL = (0, 0, 640, 400), (200, 50, 400, 300)
+
+
+@pytest.mark.parametrize("before, after, sent", [
+    (([FULL], 4), ([FULL], 5), 0),  # two tabs in one place: only the number tells them apart
+    (([FULL], 4), ([FULL], 0), 0),  # the app could not say
+    (([FULL], 4), ([SMALL, FULL], 4), 1),  # the number counts, not the rectangles
+    (([FULL], None), ([SMALL, FULL], None), 0),  # an older app sends no number
+    (([FULL], None), ([FULL, FULL], None), 0),
+    (([FULL, SMALL], None), ([FULL], None), 1),
+])
+def test_a_waiting_click_stays_in_its_window(live, before, after, sent):
+    def show(app, rects, number):
+        in_windows(app, *rects, **({} if number is None else {"window_id": number}))
+
+    async def scenario(app):
+        show(app, *before)
+        app.approve = None
+        await app.say("click Save", wait=False)
+        await app.until(lambda: app.of("confirm.request"))
+        show(app, *after)
+        app.frame("gray")
+        app.approve = True
+        await app.tell("confirm.reply", confirm_id=app.of("confirm.request")[0]["confirm_id"], approved=True)
+        await app.idle()
+
+    app = live(risky(scenario))
+    assert len(app.commands()) == sent
+    assert sent or "Nothing was sent" in app.notices()[-1]
+
+
+@pytest.mark.parametrize("rects, extra", [([FULL, FULL], {}), ([], {}), ([FULL], {"window_id": 0}), ([FULL], {"window_id": "4"})])
+def test_a_click_in_an_unknown_window_is_asked_about_and_a_mark_is_not(live, rects, extra):
+    async def scenario(app):
+        in_windows(app, *rects, **extra)
+        await app.say("click Save")
+        assert not app.commands() and not app.asked and "can't tell which window" in app.notices()[-1]
+        await app.say("highlight Save")
+        assert app.of("ink.draw")
+
+    live(scenario)
+
+
+@pytest.mark.parametrize("numbered", [True, False])
+@pytest.mark.parametrize("switch", [True, False])
+def test_a_client_with_one_target_app_names_the_window_too(live, numbered, switch):
+    """Its element tables hold the number. An older one is asked for its windows."""
+    async def scenario(app):
+        window, show = [4], app.frame
+
+        def frame(*args, **kwargs):
+            show(*args, **kwargs)
+            named = {"window_id": window[0]} if numbered else {}
+            els = [dict(e, n=n) for n, e in enumerate(app.elements, 1)]
+            tables.append(asyncio.get_running_loop().create_task(app.tell(
+                "ax.elements", table=f"e{window[0]}", frame_seq=app.seq, frame=[640, 400], elements=els, **named)))
+        app.frame, app.s.target_app, tables = frame, "FixtureApp", []
+        app.frame()
+        app.approve = None
+        await app.say("click Save", wait=False)
+        await app.until(lambda: app.of("confirm.request"))
+        if switch:
+            window[0] = 5
+            if not numbered:
+                in_windows(app, SMALL, FULL)
+        app.frame("gray")
+        app.approve = True
+        await app.tell("confirm.reply", confirm_id=app.of("confirm.request")[0]["confirm_id"], approved=True)
+        await app.idle()
+        assert bool(app.of("ax.query")) is not numbered
+
+    app = live(risky(scenario), caps=[*APP_CAPS, "ax.elements"])
+    assert len(app.commands()) == (not switch)
+
+
+# ----------------------------------------------------- corrections that are rejected
+@pytest.mark.parametrize("text", [
+    "No, click Delete.", "Don't click Save.", "No.", "No, no, wait.", "Please don't.", "Not that one.", "No, not that.",
+    "Actually, scroll down.", "Wait, the other button.", "No, I meant Delete.", "I said click Delete.", "No, that's wrong.",
+    "Click Delete instead.", "Oh no, don’t do that.", "Never mind.", "No thanks."])
+def test_corrections_are_recognized(text):
+    assert corrects(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Nice weather.", "No way!", "No problem at all.", "I don't know.", "Don't worry about it.", "Don't doubt me.", "Not bad.", "", "Actually, go ahead.",
+    "The weather is nice, actually.", "Stop signs are red.", "I never said a word.", "No, it rained.", "Click Delete.",
+    "Wait for me outside.", "Nobody clicks Save."])
+def test_other_speech_is_no_correction(text):
+    assert not corrects(text)
+
+
+@pytest.mark.parametrize("words, sent", [("No, click Delete.", 0), ("Nice weather.", 1)])
+@pytest.mark.parametrize("by", ["grammar", "planner"])
+def test_rejected_speech_ends_only_the_waiting_action(live, words, sent, by):
+    async def scenario(app):
+        app.approve = None
+        app.answers = [call(lines=['click @"Save"']), {"content": "Saved."}]
+        await app.say("click Save" if by == "grammar" else "save this and close the window", wait=False)
+        await app.until(lambda: app.of("confirm.request"))
+        planned = len(app.asked)
+        app.p = 0.4
+        await app.say(words, wait=False)
+        await app.until(lambda: app.backend.stream.outcomes["undirected"] or app.backend.stream.outcomes["stale"])
+        await app.tell("confirm.reply", confirm_id=app.of("confirm.request")[0]["confirm_id"], approved=True)
+        await app.idle()
+        assert len(app.commands()) == sent
+        if not sent:
+            assert len(app.asked) == planned and "I stopped" in app.notices()[-1]  # nothing new began
+            app.p, app.approve = 0.95, True
+            await app.say("click Save")
+            assert len(app.commands()) == 1
+
+    live(risky(scenario))
+
+
+def test_a_rejected_correction_with_nothing_waiting_does_nothing(live):
+    async def scenario(app):
+        await delegate(app)
+        generation, app.p = app.backend.stream.generation, 0.4
+        await app.say("No, click Delete.", wait=False)
+        await app.until(lambda: app.backend.stream.outcomes["undirected"])
+        assert app.backend.stream.generation == generation and not app.s.job.done() and not app.commands()
+        assert not [n for n in app.notices() if "I stopped" in n]
+
+    live(scenario)
+
+
+# -------------------------------------------------- lost answers and the pinned app
+@pytest.mark.parametrize("late", [True, False])
+def test_a_lost_acknowledgement_ends_the_planner_turn(live, late):
+    async def scenario(app):
+        real = app.s.request
+
+        async def quick(key, kind, timeout, **d):
+            return await real(key, kind, 0.3 if kind == "computer.commands" else timeout, **d)
+        app.s.request, app.reply = quick, lambda cmd: None
+        app.answers = [call(lines=['click @"Save"'])] * 3
+        await app.say("save this and close the window")
+        first, = app.commands()
+        assert len(app.asked) == 1 and "did not confirm" in app.notices()[-1]
+        app.reply = lambda cmd: {"ok": True}
+        if late:
+            await app.tell("computer.command.results", results=[dict(cmd_id=first["cmd_id"], ok=True, at=0.0)])
+        app.answers = [call(lines=['click @"Save"']), {"content": "Saved."}]
+        await app.say("save this and close the window")  # the user looked and asked again
+        assert len(app.commands()) == (2 if late else 1)  # unknown: the planner has to look first
+
+    live(scenario)
+
+
+def test_an_action_that_outlasts_the_planner_is_not_tried_again(live, monkeypatch):
+    async def scenario(app):
+        app.approve = None
+        app.answers = [call(lines=['click @"Save"'])] * 3
+        wait_for = asyncio.wait_for
+        monkeypatch.setattr("freefall.live.local.asyncio.wait_for", lambda f, timeout: wait_for(f, 0.3 if timeout == 90 else timeout))
+        await app.say("save this and close the window", wait=False)
+        await app.until(lambda: any("took too long" in n for n in app.notices()))
+        await asyncio.sleep(0.2)
+        assert len(app.asked) == 1 and len(app.of("confirm.request")) == 1
+
+    live(risky(scenario))
+
+
+@pytest.mark.parametrize("how", ["refused", "changed", "failed", "cancelled"])
+def test_drive_releases_the_app_however_the_click_ends(live, how):
+    async def scenario(app):
+        answer = app.answer
+
+        async def bind(kind, d):
+            if kind != "live.bindFrame" or how == "failed":
+                await answer(kind, d)
+            elif how == "changed":
+                await app.tell("live.focusResult", query_id=d["query_id"], status="foreground_changed")
+            elif how == "refused":
+                app.screen.cancel()
+                await app.tell("client.state", frontmost_app="Mail")
+                await answer(kind, d)
+        app.answer = bind
+        if how == "failed":
+            app.reply = lambda cmd: {"ok": False, "error": "focus_changed"}
+        await app.say("click Save", wait=False)
+        await app.until(lambda: app.of("live.bindFrame"))
+        if how == "cancelled":
+            await app.tell("computer.input.nack", scope="user-input", cmd_ids=[], released=[])
+        await app.idle()
+
+    app = live(scenario, mode="drive")
+    order = [k for k, _ in app.sent if k in ("live.bindFrame", "live.restoreFocus")]
+    assert order and order == ["live.bindFrame", "live.restoreFocus"] * (len(order) // 2)
+
+
+@pytest.mark.parametrize("working", [True, False])
+def test_a_pin_that_a_planner_turn_needs_is_kept(live, working):
+    async def scenario(app):
+        app.s.live.expected_app = "Notes"
+        app.backend.working = lambda: working
+        await app.say("click Save", wait=False)
+        await app.until(app.commands)
+        await asyncio.sleep(0.3)
+        assert bool(app.of("live.restoreFocus")) is not working
+
+    live(scenario, mode="drive")
+
+
+def test_outside_drive_nothing_is_pinned_or_released(live):
+    app = live(lambda app: app.say("click Save"))
+    assert app.commands() and not app.of("live.bindFrame") and not app.of("live.restoreFocus")
 
 
 # ------------------------------------------------------------ switch and rollback
