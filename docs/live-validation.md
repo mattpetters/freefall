@@ -124,7 +124,8 @@ Thresholds, fixed before measuring: those of the I1 gate. Zero vetoes. Marks: me
 has not been done. It needs the `transient` family with `live_fast_commands` and `live_timeline` on in one arm, and:
 
 - the real delay from the screen change to the frame's stamp, and from the sound to the chunk's stamp
-- the real capture rate under load (`Timeline.shown` relies on 250 ms between a change and its frame)
+- the real capture rate under load (`Timeline.shown` relies on 250 ms between a change that the app notices and its frame), and how
+  often the app notices a change only with its next heartbeat
 - speech-to-text that hears a lone "Mark."
 - a planner model that reads a picture of at most 640 pixels on its long side
 - how often a normal, busy screen leads to a question instead of an answer

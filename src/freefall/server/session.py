@@ -112,7 +112,7 @@ class Session:
         self.tracer = None  # redacted Live trace, only with log_sessions
         self.unsettled = {}  # cmd_id -> line: Live input sent, with no result yet
         self.frame_refs = {}  # seq -> (place, FrameRef), only while fast commands run
-        self.frame_place = None
+        self.frame_place = self.seen_display = None
         self.history = None  # live.history.ScreenHistory, only while live_timeline runs (sync_history)
         self.geometry_rev = self.target_rev = 0
         self.switched_us = -1  # when target_rev last changed
@@ -302,9 +302,11 @@ class Session:
             return known[1]
         if place != self.frame_place:
             self.geometry_rev += 1
-            if self.frame_place and place[2] != self.frame_place[2]:
-                self.forget()  # another display
             self.frame_place = place
+        if "scale" in m and m.get("display") != self.seen_display:  # only metadata names the display for sure
+            before, self.seen_display = self.seen_display, m.get("display")
+            if before is not None and self.forget():
+                self.live.tell_forgotten()
         at = c.to_us(f.t)
         if known:
             header = known[1].header  # when it was captured does not change
@@ -323,6 +325,14 @@ class Session:
     def newest_ref(self):
         f = self.ring.newest()
         return None if f is None else self.frame_ref(f)
+
+    @staticmethod
+    def noticed(f):
+        """Where the app saw a change in this frame, or None: a heartbeat, or an app that does not say."""
+        r = f.meta.get("changed_rect")
+        if not (isinstance(r, list) and len(r) == 4 and all(type(v) is int and 0 <= v <= 100_000 for v in r) and r[2] and r[3]):
+            return None
+        return c.Box(x0=float(r[0]), y0=float(r[1]), x1=float(r[0] + r[2]), y1=float(r[1] + r[3]))
 
     async def look(self, ref):
         """What accessibility says about the screen in `ref` (targets.Look)."""
@@ -461,7 +471,7 @@ class Session:
                         if self.live is not None and self.live.fast and f is self.ring.newest():
                             ref = self.frame_ref(f)
                             if self.history is not None:
-                                self.history.timeline.revise(ref)
+                                self.history.timeline.revise(ref, self.noticed(f))
             case "input.audio.end":
                 # Always consume this recording, including on cancellation or
                 # overlap. Otherwise the next utterance inherits old audio.
