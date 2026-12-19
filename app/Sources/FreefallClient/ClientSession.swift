@@ -134,7 +134,7 @@ public final class ClientSession {
 
     public func close() {
         stopped = true
-        watchSound(nil)
+        stopHearing()
         restoreLiveFocus()
         connection.onEvent = nil
         connection.onOpen = nil
@@ -279,6 +279,75 @@ public final class ClientSession {
         }
     }
 
+    // MARK: the target app's sound (live.playback)
+
+    /// The app whose sound the user allowed in Settings. The brain cannot widen this.
+    public var playbackApp: String? {
+        didSet { if playbackApp != oldValue { endPlayback(.stopped) } }
+    }
+    private(set) var playback: PlaybackCapture?
+    private var playbackID: String?
+    private var playbackSeq: UInt32 = 1
+    var openPlayback: (PlaybackCapture) async throws -> Void = { try await $0.start() }  // replaced by tests
+
+    private func hearApp(_ r: LivePlayback) {
+        guard r.on else {
+            if r.id == playbackID { endPlayback(nil) }
+            return
+        }
+        endPlayback(nil)
+        guard !stopped, live?.provider?.hasPrefix("local:") == true, let app = r.app, app == config.targetApp, app == playbackApp,
+              BrainLaunch.localEndpoint(config.brainURL.absoluteString) != nil else {
+            send(EventType.livePlayback, LivePlaybackState(id: r.id, state: "ended", reason: "notAllowed"))
+            return
+        }
+        playbackID = r.id
+        Task { @MainActor [weak self] in
+            // Screen capture binds the process. Right after a connect it may not have done so yet.
+            for _ in 0..<50 where self?.playbackID == r.id && self?.capturer?.bound == nil {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard let self, self.playbackID == r.id else { return }
+            guard let target = self.capturer?.bound else { return self.endPlayback(.targetLost) }
+            let c = PlaybackCapture(target: target, clock: self.clock, firstSeq: self.playbackSeq)
+            c.onChunk = { [weak self] chunk in
+                DispatchQueue.main.async {
+                    guard let self, self.playbackID == r.id else { return }
+                    self.connection.send(media: MediaFrame(kind: .playback, ts: chunk.ts, seq: chunk.seq, payload: chunk.pcm))
+                }
+            }
+            c.onEnd = { [weak self] why in
+                DispatchQueue.main.async { if self?.playbackID == r.id { self?.endPlayback(why) } }
+            }
+            self.playback = c
+            do {
+                try await self.openPlayback(c)
+                guard self.playbackID == r.id else { return }
+                self.send(EventType.livePlayback, LivePlaybackState(id: r.id, state: "on"))
+            } catch {
+                if self.playbackID == r.id { self.endPlayback(error as? PlaybackEnd ?? .streamFailed) }
+            }
+        }
+    }
+
+    /// Nothing is captured or sent after this. `why` is for the brain, unless it asked for the end itself.
+    private func endPlayback(_ why: PlaybackEnd?) {
+        guard let id = playbackID else { return }
+        playbackID = nil
+        if let c = playback {
+            c.stop()
+            playbackSeq = c.nextSeq &+ 1  // skip one: the next capture does not continue this one
+        }
+        playback = nil
+        if let why { send(EventType.livePlayback, LivePlaybackState(id: id, state: "ended", reason: why.rawValue)) }
+    }
+
+    /// Every way to stop Live ends here: no sound cue listener and no app audio is left.
+    private func stopHearing() {
+        watchSound(nil)
+        endPlayback(.stopped)
+    }
+
     public func sendAudio(_ chunk: Data, seq: UInt32) {
         soundListener?.feed(chunk)
         connection.send(media: micFrame(chunk, seq: seq))
@@ -304,7 +373,7 @@ public final class ClientSession {
     }
 
     public func stopLive() {
-        watchSound(nil)
+        stopHearing()
         send(EventType.liveStop, [String: String]())
         voice.flush()
     }
@@ -624,6 +693,8 @@ public final class ClientSession {
             break  // the app reads the report itself (AppState)
         case "live.watchSound":
             if let data = try? env.payload([String: String].self) { watchSound(data["token"]) }
+        case EventType.livePlayback:
+            if let p = try? env.payload(LivePlayback.self) { hearApp(p) }
         case "live.openApp":
             if let request = try? env.payload([String: String].self),
                let name = request["name"], let query = request["query_id"] {
@@ -634,7 +705,7 @@ public final class ClientSession {
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
-                if !l.on { fence.update(nil); watchSound(nil); restoreLiveFocus(); voice.flush() }
+                if !l.on { fence.update(nil); stopHearing(); restoreLiveFocus(); voice.flush() }
                 overlay?.model.set(state: l.on ? .listening : .idle)
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
@@ -833,7 +904,7 @@ public final class ClientSession {
         case .killAll:
             halt(nack: .escape)
             stopped = true
-            watchSound(nil)
+            stopHearing()
             restoreLiveFocus()
             overlay?.model.set(state: .paused, text: "Stopped")
         }
@@ -841,7 +912,7 @@ public final class ClientSession {
 
     public func userStop() {
         stopped = true
-        watchSound(nil)
+        stopHearing()
         restoreLiveFocus()
         halt(nack: .escape)
     }
