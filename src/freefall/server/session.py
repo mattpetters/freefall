@@ -111,6 +111,7 @@ class Session:
         self.frame_refs = {}  # seq -> (place, FrameRef), only while fast commands run
         self.frame_place = None
         self.geometry_rev = self.target_rev = 0
+        self.switched_us = -1  # when target_rev last changed
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
@@ -425,6 +426,7 @@ class Session:
                     raise ValueError("invalid held keys")
                 if not self.target_app and "frontmost_app" in d and d["frontmost_app"] != self.state.get("frontmost_app"):
                     self.target_rev += 1  # input would reach another app now
+                    self.switched_us = c.to_us(self.clock.now())
                 self.state.update(d)
                 if "drive_consent" in d:
                     self.consent = d["drive_consent"] is True

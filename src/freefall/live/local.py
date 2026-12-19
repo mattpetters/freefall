@@ -322,8 +322,9 @@ class LocalLiveBackend:
         """Start a planner turn for an accepted request, or handle a sound cue."""
         if not self.cues_enabled:
             prior, self.clarification = self.pending_question(), None
-            if prior:  # no router here: the planner sees both and decides if they belong together
-                text = f"Original request: {prior}\nClarification: {text}"
+            if prior:  # no router here: the planner decides if this is the answer or a new request
+                text = (f"Earlier unfinished request (use it only if the new message answers it): {prior}\n"
+                        f"New message: {text}")
             await self.q.put(LiveEvent("transcript_in", text=text, final=True, generation=self._stamp()))
             self._start_turn(text)
             return

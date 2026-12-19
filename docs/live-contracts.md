@@ -144,7 +144,8 @@ never for logs. `repr` and validation errors leave private text out.
 The four settings are `live_fast_commands`, `live_timeline`, `live_playback` and
 `live_observer`. All are off by default. `effective_settings` applies the rule
 that playback and the observer need the timeline. Only a literal `True` enables
-a setting.
+a setting. The config fields `live_observer_url` and `live_observer_model` name the
+observer's model server. Both are empty by default, and nothing reads them yet.
 
 Tasks F, H and I have confirmed the media extension: both capabilities, kind 4 for
 app audio, and the unchanged 13-byte media header. Nothing advertises either
@@ -213,7 +214,8 @@ microphone -> LocalSpeechStream -> FastCommandParser -> LocalTargetResolver -> T
                                         +---- planner <--------+  (complex request, or no match)
 ```
 
-- `LiveAgent.use_fast(on)` switches it. Off returns only after its work has ended.
+- `LiveAgent.use_fast(on)` switches it. Off returns only after its work has ended. A
+  delegated task is not part of that work: it runs on in both directions.
 - `Session.live_act(lines, guard=Ticket(...))` is the only way to send input for a request.
   The safety gate and the confirmation come first. Then `LiveAgent.clear_to_send` waits
   for silence, finds the target again, calls `live.bindFrame` in Drive, and runs
@@ -221,6 +223,8 @@ microphone -> LocalSpeechStream -> FastCommandParser -> LocalTargetResolver -> T
 - A mark only draws. A select is one click. A scroll goes to its target, or to the
   middle of the front window. Each runs at most once. A refused attempt is tried again
   up to three times, because it sent nothing.
+- A request belongs to the app that was in front when the user began to speak. If another
+  app comes to the front before the send, the request is refused for good.
 - If several elements match, Freefall asks. If none does, the planner gets the request.
   Once a target was found and then lost, Freefall says so and does nothing.
 - A tool call from a planner reply that comes after a stop, takeover or correction is refused.

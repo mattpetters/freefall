@@ -490,6 +490,28 @@ def test_a_stop_during_a_delegated_task_does_not_wake_the_planner(live, how):
     assert not live(scenario).commands()
 
 
+@pytest.mark.parametrize("first", [True, False])
+def test_a_settings_switch_leaves_a_delegated_task_and_its_note_alone(live, first):
+    async def scenario(app):
+        done = asyncio.Event()
+
+        async def plan(brain, task):
+            await done.wait()
+        app.s.plan = plan
+        app.answers = [call("task", op="delegate", text="sort the files"), {"content": "Started."}]
+        await app.say("sort my files and then tell me about it", wait=False)
+        await app.until(lambda: len(app.asked) == 2)
+        for rev, on in ((2, not first), (3, first)):
+            await app.tell("live.settings", rev=rev, settings={"live_fast_commands": on})
+            await asyncio.sleep(0.05)
+            assert app.s.live.fast is on and not app.s.job.done()
+        done.set()
+        await app.until(lambda: len(app.asked) == 3)  # the planner hears that the task ended
+        assert "Delegated task" in json.dumps(app.asked[2])
+
+    live(scenario, fast=first)
+
+
 def test_a_command_during_a_delegated_task_says_why_it_was_not_done(live):
     async def scenario(app):
         await delegate(app)
@@ -513,7 +535,7 @@ def test_a_declined_command_says_so(live):
 def test_an_app_switch_blocks_input_before_a_new_frame_arrives(live, words):
     async def scenario(app):
         await app.tell("client.state", frontmost_app="Notes")
-        app.frame()
+        await asyncio.sleep(0.5)
         app.approve = None
         await app.say(words, wait=False)
         await app.until(lambda: app.of("confirm.request"))
@@ -526,6 +548,60 @@ def test_an_app_switch_blocks_input_before_a_new_frame_arrives(live, words):
 
     app = live(risky(scenario))
     assert not app.commands() and "Nothing was sent" in app.notices()[-1]
+
+
+@pytest.mark.parametrize("words", ["scroll down", "click Save"])
+@pytest.mark.parametrize("when", ["speaking", "reconcile", "fresh"])
+def test_a_request_never_follows_the_user_into_another_app(live, when, words):
+    async def scenario(app):
+        await app.tell("client.state", frontmost_app="Notes")
+        await asyncio.sleep(0.5)
+        switched = []
+
+        async def switch():
+            if not switched:
+                switched.append(True)
+                await app.tell("client.state", frontmost_app="Mail")
+                app.frame("gray")  # the new app is on screen before the check
+
+        if when == "speaking":
+            app.said = words
+            app.hear(tone(0.5))
+            await asyncio.sleep(0.05)
+            await switch()
+            app.hear(tone(0.3) + silence(1.0))
+            await app.idle()
+        else:
+            real = getattr(app.s, when)
+
+            async def during(*args):
+                await switch()
+                return await real(*args)
+            setattr(app.s, when, during)
+            await app.say(words)
+        assert switched
+        await asyncio.sleep(2)  # what was on screen before the switch is no longer "just now"
+        n = len(app.notices())
+        await app.say(words)  # asked again, now for the new app
+        assert len(app.commands()) == 1 and len(app.notices()) == n
+
+    app = live(scenario)
+    assert "app in front changed" in app.notices()[0] and not app.asked
+
+
+def test_a_switch_just_before_speaking_needs_a_picture_of_the_new_app(live):
+    async def scenario(app):
+        await app.tell("client.state", frontmost_app="Notes")
+        app.screen.cancel()
+        app.frame()
+        await app.tell("client.state", frontmost_app="Mail")
+        await asyncio.sleep(0.5)
+        await app.say("scroll down")
+        assert not app.commands() and "Nothing was sent" in app.notices()[-1]
+        app.frame("gray")
+        await app.say("scroll down")
+
+    assert len(live(scenario).commands()) == 1
 
 
 @pytest.mark.parametrize("sent", [False, True])
@@ -553,7 +629,16 @@ def test_an_answer_reaches_the_planner_with_its_request(live, request_, answer):
         await app.say(answer)
 
     said = json.dumps(live(scenario).asked[0])
-    assert f"Original request: {request_}" in said and f"Clarification: {answer}" in said
+    assert f"answers it): {request_}" in said and f"New message: {answer}" in said
+
+
+def test_a_new_request_is_not_called_an_answer_to_the_old_one(live):
+    async def scenario(app):
+        await app.say("click Delete")
+        await app.say("open my calendar and find the next meeting")
+
+    said = json.dumps(live(scenario).asked[0])
+    assert "only if the new message answers it" in said and "Clarification:" not in said
 
 
 @pytest.mark.parametrize("next_", ["never mind", "click Save", "don't click Save"])
@@ -637,6 +722,17 @@ def test_without_an_addressee_check_fast_commands_stay_off(live):
         await app.until(lambda: app.asked)
 
     assert not live(scenario, filtered=None).commands()
+
+
+def test_the_observer_has_no_server_and_no_model_by_default(tmp_path):
+    from freefall.config import load_config
+    path = tmp_path / "freefall.toml"
+    path.write_text("")
+    cfg = load_config(path)
+    assert (cfg.live_observer, cfg.live_observer_url, cfg.live_observer_model) == (False, "", "")
+    path.write_text('live_observer_url = "http://127.0.0.1:9000/v1"\nlive_observer_model = "some-model"')
+    cfg = load_config(path)
+    assert (cfg.live_observer_url, cfg.live_observer_model) == ("http://127.0.0.1:9000/v1", "some-model")
 
 
 def test_frame_identity_changes_only_with_the_captured_area():
