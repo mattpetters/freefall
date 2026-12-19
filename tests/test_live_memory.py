@@ -35,12 +35,16 @@ class Mac(App):
     def now(self):
         return time.monotonic() - self.origin
 
-    def frame(self, color=None, size=(640, 400), ts=None):
-        self.color = color or self.color
+    def frame(self, color=None, size=(640, 400), ts=None, missed=False):
+        """`missed`: the app did not notice the change, so it only sends its heartbeat."""
+        before, self.color = self.color, color or self.color
         self.seq += 1
         b = BytesIO()
         Image.new("RGB", size, self.color).save(b, "JPEG")
         self.s.media(HEADER.pack(1, self.now() if ts is None else ts, self.seq) + b.getvalue())
+        changed = [0, 0, *size] if color and color != before and not missed else []
+        asyncio.get_running_loop().create_task(self.tell("media.frame.meta", seq=self.seq, display=1, scale=1.0,
+                                                         changed_rect=changed))
 
     async def heartbeat(self):
         while True:
@@ -204,6 +208,49 @@ def test_an_unknown_moment_is_asked_about(mac, words):
     app = mac(lambda app: app.say(words))
     assert app.lookups() == [("abstain", R.MISSING)]
     assert app.notices()[-1].endswith("?") and not app.asked and not app.commands()
+
+
+def test_a_change_that_came_with_a_heartbeat_is_asked_about(mac):
+    async def scenario(app):
+        app.screen.cancel()
+        await asyncio.sleep(1)
+        app.frame("red")
+        app.said = "Mark."
+        app.pcm += tone(0.4)  # the light turns green about now
+        await asyncio.sleep(1)
+        app.frame((0, 128, 0), missed=True)
+        app.screen = asyncio.create_task(app.heartbeat())
+        await asyncio.sleep(0.6)
+        await app.say(QUESTION)
+
+    app = mac(scenario)
+    assert app.lookups() == [("abstain", R.GAP)] and app.notices()[-1].endswith("?") and not app.asked
+
+
+def test_a_word_inside_a_longer_utterance_is_not_dated_to_its_middle(mac):
+    async def scenario(app):
+        app.said = "Okay Freefall, um, please, mark."
+        app.pcm += tone(1.6)
+        await asyncio.sleep(1.25)
+        app.frame("red")  # before the last word
+        await asyncio.sleep(1.5)
+        await app.idle()
+        await app.say(QUESTION)
+
+    app = mac(scenario)
+    assert app.lookups() == [("abstain", R.AMBIGUOUS)] and not app.asked
+
+
+@pytest.mark.parametrize("words", ["Don't click the Save button that was there when I said scroll down",
+                                   "Don't click Save, when I said mark", "Stop, when I said mark"])
+def test_a_refusal_or_stop_about_the_past_never_reaches_the_planner(mac, words):
+    async def scenario(app):
+        await app.say("Mark.")
+        await app.say(words)
+        assert bool(app.s.history._heard) != words.startswith("Stop")  # a stop forgets the moment
+
+    app = mac(scenario)
+    assert not app.asked and not app.commands() and not app.lookups()
 
 
 def test_words_said_twice_are_asked_about(mac):
@@ -371,14 +418,15 @@ def test_the_memory_is_gone_when_it_may_not_run(mac, how):
     mac(scenario)
 
 
-def test_an_answer_about_a_forgotten_moment_is_not_given(mac):
+@pytest.mark.parametrize("how", [_switch, _display])
+def test_an_answer_about_a_forgotten_moment_is_not_given(mac, how):
     async def scenario(app):
         app.answers = [{"content": "It was red."}]
         await flash(app)
         app.gate = asyncio.Event()
         await app.say(QUESTION, wait=False)
         await app.until(lambda: app.asked)
-        await app.tell("client.state", frontmost_app="Other")
+        await how(app)
         app.gate.set()
         await app.idle()
 
@@ -492,15 +540,16 @@ class Screen:
         self.clock = FakeClock()
         self.t, self.seq = Timeline("s", self.clock), 0
 
-    def at(self, ms, color, **ref):
+    def at(self, ms, color, noticed=c.Box(x0=0.0, y0=0.0, x1=64.0, y1=40.0), **ref):
         self.clock.set(ms * 1000)
         self.seq += 1
         b = BytesIO()
         Image.new("RGB", (64, 40), color).save(b, "JPEG")
         head = c.Header(session="s", source=c.Source.SCREEN, seq=self.seq, span=c.Span(start_us=ms * 1000, end_us=ms * 1000),
                         uncertainty_us=50_000, basis=c.Basis.CLIENT, received_us=ms * 1000)
-        self.t.add_frame(c.FrameRef(**dict(header=head, width=64, height=40, display_id=1, geometry_rev=1,
-                                           target_rev=1) | ref), b.getvalue())
+        ref = c.FrameRef(**dict(header=head, width=64, height=40, display_id=1, geometry_rev=1, target_rev=1) | ref)
+        self.t.add_frame(ref, b.getvalue())
+        self.t.revise(ref, noticed)
         return self
 
     def shown(self, ms, error=90):
@@ -516,6 +565,20 @@ def test_the_picture_at_a_time_is_the_last_one_before_it():
     assert s.shown(2600) is R.AMBIGUOUS  # red came only just before
     assert s.shown(900) is R.MISSING
     assert s.shown(3900) is R.LOW_CONFIDENCE  # a change could still be on its way
+
+
+def test_a_change_that_the_app_did_not_notice_has_no_time():
+    """It arrives with a heartbeat, up to a second late. Red and this green are equally bright to the app."""
+    green = (0, 128, 0)
+    s = Screen().at(0, "red").at(1000, "red").at(2000, green, noticed=None).at(3000, green, noticed=None)
+    assert s.shown(1500, 140) is R.GAP
+    assert s.shown(500, 140) == [1, 2]  # red was seen on both sides
+    assert s.shown(2500, 140) == [3, 4]
+    s = Screen().at(1000, "red").at(2000, green, noticed=c.Box(x0=0.0, y0=0.0, x1=5.0, y1=5.0)).at(3000, green)
+    assert s.shown(1500, 140) is R.GAP  # it noticed something else
+    s = Screen().at(1000, "red")
+    s.clock.set(1_900_000)
+    assert s.shown(1300, 140) is R.LOW_CONFIDENCE  # no next sighting yet
 
 
 def test_holes_moves_and_privacy_make_the_picture_unknown():
@@ -551,6 +614,8 @@ def test_words_leave_the_memory_after_its_horizon():
     head = c.Header(session="s", source=c.Source.SPEECH, seq=1, span=c.Span(start_us=4_000_000, end_us=4_400_000),
                     uncertainty_us=90_000, basis=c.Basis.SAMPLES, received_us=5_000_000)
     h.hear(SimpleNamespace(header=head, state=c.SpeechState.FINAL, text="Okay, mark.", utterance_id="u1"))
+    assert h.when("mark", "u2") == (4_200_000, 290_000)  # "okay" was part of it
+    h.hear(SimpleNamespace(header=head, state=c.SpeechState.FINAL, text="Mark.", utterance_id="u1"))
     assert h.when("mark", "u2") == (4_200_000, 90_000)
     clock.advance(9_000_000)
     assert h.when("mark", "u2").reason is R.MISSING and not h._heard

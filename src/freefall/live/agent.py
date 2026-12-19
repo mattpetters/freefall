@@ -625,17 +625,20 @@ class LiveAgent:
             await self._notice("OK. You can ask about this moment.")
             return True
         asked = past(speech.text)
-        if asked is None or not speech.complete:
+        if asked is None:
             return False
         said, rest = asked
         with stopwatch() as took:
             intent = self.parser.parse(replace(speech, text=rest))
-        if isinstance(intent, c.Abstention) and intent.reason is not c.Reason.INCOMPLETE:
-            return False  # a stop, or a command not to do something
         acts = isinstance(intent, c.Intent) and intent.kind is not c.IntentKind.PLAN
         s.trace(TraceKind.INTENT, intent, duration_us=took.us, route="grammar",
                 generation=speech.generation, utterance_id=speech.utterance_id)
         await self._heard_request(speech)
+        if isinstance(intent, c.Abstention) and intent.reason is not c.Reason.INCOMPLETE:
+            # A stop, or a command not to do something. Not for the planner: the words that name the moment could read as a command.
+            if intent.reason is c.Reason.STOP:
+                await s.stop(heard=True)
+            return True
         if acts and speech.text in self.backend.doubtful:  # the planner could only use the screen as it is now
             await self._notice("Was that for me? Nothing was sent. Please ask again.")
             return True
@@ -688,6 +691,9 @@ class LiveAgent:
         cut = self.answering is not None and self.answering.cancel()
         self.answering = None
         return cut
+
+    def tell_forgotten(self) -> None:
+        self._watch(self.say_forgotten())
 
     async def say_forgotten(self) -> None:
         await self._notice("I no longer have that moment of the screen. Please ask about what you see now.")

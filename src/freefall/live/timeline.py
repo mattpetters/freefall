@@ -43,6 +43,7 @@ class _Entry:
     print: Image.Image  # small RGB copy for comparison
     size: int
     changed: tuple[Box, ...] = ()  # against the frame kept before it
+    noticed: Box | None = None  # where the app itself saw a change when it sent this frame
 
     @property
     def seq(self) -> int:
@@ -127,13 +128,16 @@ class Timeline:
                 self._forget(self._frames[0])
                 self.dropped[LossReason.CAPACITY] += 1
 
-    def revise(self, ref: FrameRef) -> None:
-        """Correct a kept frame whose metadata arrived after its picture."""
+    def revise(self, ref: FrameRef, noticed: Box | None = None) -> None:
+        """Complete a kept frame with its metadata, which arrives after its picture. `noticed` is
+        where the app saw a change. None: it saw none (a heartbeat), or did not say."""
         with self._lock:
             entry = next((e for e in self._frames if e.seq == ref.header.seq), None)
-            if entry is not None and entry.ref != ref:
-                entry.ref = ref
-                self._compare(entry)
+            if entry is not None:
+                entry.noticed = noticed
+                if entry.ref != ref:
+                    entry.ref = ref
+                    self._compare(entry)
 
     def add(self, event: Evidence | Loss) -> None:
         if not isinstance(event, (Evidence, Loss)):
@@ -205,10 +209,12 @@ class Timeline:
     def shown(self, us: int, error_us: int, every_us: int = 250_000) -> Evidence | Abstention:
         """Which picture was on screen at `us`, give or take `error_us`, or why that is not known.
 
-        `at` needs a sighting close to the time. This also answers between two different pictures,
-        because the app sends a change within `every_us` (4 frames a second) and an unchanged
-        screen every second. So the last picture before the time was still there if no other one
-        came until `every_us` after it. `source_ids` names every frame that showed that picture.
+        `at` needs a sighting close to the time. This also answers between two sightings. Between two
+        equal ones the picture counts as unchanged. Between two different ones it depends on who
+        saw the change: the app sends a change that it notices within `every_us` (4 frames a second),
+        so the old picture was there until then. It misses some changes (equal brightness, or small),
+        and those arrive up to a second late with the next heartbeat. Then, and while there is no next
+        sighting, nobody knows. `source_ids` names every frame that showed the picture.
         """
         # ponytail: 4 frames a second is the app's setting, not a promise. If the app can be slower,
         # it must report its rate, or a change that came late is dated too late here.
@@ -236,9 +242,11 @@ class Timeline:
             if any(_difference(last, e) for e in rivals):
                 return no(self._conflict([last, *rivals]), 1 + len(rivals))
             if last.start - last.error <= until:  # nothing may be missing from there to the next sighting
-                after = rest[0][0] if rest else None
-                if (rivals or (after.start if after else now) - last.end > self.max_hold_us
-                        or after and after.seq != last.seq + 1
+                if not rest:
+                    return no(Reason.LOW_CONFIDENCE)
+                after = rest[0][0]
+                if (rivals or after.start - last.end > self.max_hold_us or after.seq != last.seq + 1
+                        or not self._noticed(last, after)
                         or any(x.source is Source.SCREEN and x.span.start_us <= until and x.span.end_us >= last.end
                                for x in self._losses)):
                     return no(Reason.GAP)
@@ -357,6 +365,17 @@ class Timeline:
                 and not any(x.source is Source.SCREEN and x.span.start_us <= e.start and x.span.end_us >= a.end
                             for x in self._losses)
                 and (len(run) == 1 or not _difference(run[0], e)))  # a slow fade is a change too
+
+    @staticmethod
+    def _noticed(a: _Entry, b: _Entry) -> bool:
+        """Did the app see everything that differs between these two frames, so that `b` came right after it?"""
+        box = b.noticed
+        if box is None:
+            return False
+        # The app compares a grid of points and this compares a small copy, so edges differ a little.
+        m = 16 + b.ref.width / b.print.width
+        return all(d.x0 >= box.x0 - m and d.y0 >= box.y0 - m and d.x1 <= box.x1 + m and d.y1 <= box.y1 + m
+                   for d in _difference(a, b))
 
     @staticmethod
     def _distance(e: _Entry, us: int) -> int:

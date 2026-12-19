@@ -13,6 +13,7 @@ stays in memory and is dropped after the timeline's horizon of a few seconds.
 """
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 
 from .alignment import AudioAligner, OffsetMapper, header
@@ -90,14 +91,14 @@ class ScreenHistory:
         self.prune()
         want = normalize(said)
         heard = [(s, _plain(s.text)) for i, s in self._heard.items() if i != asking]
-        whole = [s for s, text in heard if text == want]
-        found = whole or [s for s, text in heard if want and f" {want} " in f" {text} "]
+        found = [s for s, text in heard if text == want] or [s for s, text in heard if want and f" {want} " in f" {text} "]
         if len(found) != 1:
             return Abstention(reason=Reason.AMBIGUOUS if found else Reason.MISSING, candidates=len(found))
         head = found[0].header
         start, end = head.span.start_us, head.span.end_us
-        # One word of a longer sentence may be anywhere in it.
-        return (start + end) // 2, head.uncertainty_us + (0 if whole else (end - start + 1) // 2)
+        # Words may be anywhere in what was heard around them, also in "okay" or "please".
+        alone = re.findall(r"\w+", normalize(found[0].text)) == re.findall(r"\w+", want)
+        return (start + end) // 2, head.uncertainty_us + (0 if alone else (end - start + 1) // 2)
 
     # ----------------------------------------------------------------- memory
     def prune(self) -> None:

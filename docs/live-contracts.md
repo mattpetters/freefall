@@ -267,21 +267,25 @@ what was said, in memory only. It answers requests about the moment when the use
 | "What color was the light when I said mark?" | The planner's model gets that one old picture and the question, with no tools and no chat history. Its answer is shown. |
 | "Click the Save button that was there when I said mark" | The old screen only says which element is meant. It is found again on the newest frame, and only that place is used. The risk check, the confirmation and the last check are the same as for every click. |
 
-- The moment is the middle of the spoken words. If the words are part of a longer sentence, they can be anywhere
-  in it, so the uncertainty grows by half the sentence.
-- `Timeline.shown` gives the picture that was on screen then. It relies on the app's 4 frames a second: the last
-  picture before the moment counts only if no different one came until 250 ms after it, plus the uncertainty. A
-  client that is slower than this must say so first. Nothing reports the rate today.
+- The moment is the middle of the spoken words. If anything else was said with them, also "okay" or "please", they can
+  be anywhere in it, so the uncertainty grows by half the utterance.
+- `Timeline.shown` gives the picture that was on screen then. Between two equal sightings it counts as unchanged.
+  Before a different one, it counts only if the app noticed the whole change (`changed_rect`) and the new picture came
+  more than 250 ms after the moment, plus the uncertainty. The app compares brightness at a grid of points. It misses
+  a change from red to an equally bright green, or a very small one, and sends it up to a second late with the next
+  heartbeat. Nobody knows when such a change happened, so Freefall asks. It also asks while there is no next sighting.
+- Two limits remain. A change that the app misses and that is undone before the next heartbeat leaves no trace. And a
+  client that sends fewer than 4 frames a second must say so first, because nothing reports the rate today.
 - Freefall asks, and sends nothing, if the words were not heard or were heard twice, if the screen changed around that
   moment, if frames are missing or were held by the privacy guard, if the moment is too old, or if the element is not on
-  the screen now. It never falls back to the planner, which sees only the present. Any change counts, also a blinking
+  the screen now. A stop stops, and "don't ..." does nothing. None of these requests falls back to the planner, which sees only the present. Any change counts, also a blinking
   cursor, so a busy screen leads to questions.
 - Only wordings with "when I said ..." or "at the moment I said ..." count as a request about the past. Other wordings,
   such as "a moment ago", go the normal way and see the present.
 - Only frames that the privacy guard admitted get in. A held frame leaves a `Loss`, so nobody claims to know that time.
 - The memory is cleared at once, before anything else runs, on a guard trip, a stop or takeover, another app in front
   (without a target app), another display, Live off, a closed connection, and when `live_timeline` or
-  `live_fast_commands` goes off. An answer in progress is dropped. A new connection starts empty.
+  `live_fast_commands` goes off. An answer in progress is dropped, and the user is told unless they ended it or Live ended. A new connection starts empty.
 
 To go back, switch "Screen history" off in the app, or set `live_timeline = false` for a client that sends no settings.
 It takes effect in the running session, and arrival times count again.
