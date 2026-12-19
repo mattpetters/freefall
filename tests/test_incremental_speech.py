@@ -12,7 +12,7 @@ import pytest
 from freefall.audio.stt import OpenAITranscription, RollingDecoder
 from freefall.live import contracts as c
 from freefall.live import speech as speech_module
-from freefall.live.speech import (LocalSpeechStream, _dangling, complete_command, is_stop, retracts, stands_alone,
+from freefall.live.speech import (LocalSpeechStream, _dangling, _respaced, complete_command, is_stop, retracts, stands_alone,
                                   unclear)
 from live_fixtures import FakeClock
 
@@ -494,7 +494,7 @@ def test_silence_after_a_cut_adds_nothing():
 
 
 @pytest.mark.parametrize("text,complete", [
-    ("find a route with no stop", True), ("click no cancel", False), ("scroll down wait stop", False)])
+    ("find a route with no stop", True), ("click no cancel", False)])
 @pytest.mark.parametrize("busy", [True, False])
 def test_a_request_ending_in_no_stop_is_kept(text, complete, busy):
     async def go():
@@ -852,22 +852,29 @@ def test_an_unfinished_sentence_is_final_but_not_complete():
 
 
 def test_phrase_rules():
-    for t in ("Stop.", "Stop, stop!", "no wait, stop it", "Never mind.", "cancel that please"):
+    for t in ("Stop.", "Stop, stop!", "no wait, stop it", "Never mind.", "cancel that please",
+              "Wait.", "No, wait!", "Hold on.", "Hold on a second.", "Hang on.", "Free fall stop.", "Hey Freefall, stop.",
+              "Hold on hold on.", "hang on wait", "hold on wait", "hold on stop", "Hold on just a second.", "Wait, please.",
+              "stop wait", "wait wait stop"):
         assert is_stop(t), t
-    for t in ("stop the music", "don't stop", "click the stop button", "bus stop", ""):
+    for t in ("stop the music", "don't stop", "click the stop button", "bus stop", "", "Wait for me outside.", "Click Wait.",
+              "hold on to that file", "Wait, the other button.", "free fall"):
         assert not is_stop(t) and not retracts(t), t
     for t in ("Scroll… actually stop.", "scroll actually stop", "open settings, no, never mind", "scroll down. No stop!",
               "scroll down, wait stop", "Scroll down. Stop.", "Scroll down, stop.", "Scroll down stop",
               "Click Save, stop.", "scroll down please stop scrolling",
               "Okay scroll down stop", "Scroll down a lot stop", "scroll down five lines stop",
               "scroll down a lot more stop", "scroll down quite a lot stop", "scroll down just a little stop",
-              "scroll down a few more lines stop"):
+              "scroll down a few more lines stop", "Scroll down no stop.", "Scroll down, no stop.", "scroll down wait stop",
+              "Click Harbor No Wait Stop.", "Click Harbor, no wait stop.", "Click Save, wait.", "Click Save. Hold on.", "Scroll down wait.", "click save hold on stop"):
         assert retracts(t), t
-    for t in ("find a route with no stop", "Find a route, no stop.", "click no cancel", "scroll down wait stop",
+    for word in ("wait", "stop", "hold on", "wait please", "stop wait"):
+        assert not is_stop(f"{word} " * 200 + "x") and not retracts(f"{word} " * 200 + "x")  # and quickly
+    for t in ("find a route with no stop", "Find a route, no stop.", "click no cancel", "click the stop button",
               "Did it actually stop?", "book a non-stop",
               "scroll down in the bus stop"):
         assert not retracts(t), t
-    assert unclear("click no cancel") and unclear("scroll down wait stop") and not unclear("a route with no stop")
+    assert unclear("click no cancel") and not unclear("a route with no stop")
     assert is_stop("Stop the task.") and is_stop("cancel that task") and not is_stop("stop the task manager")
     for t in ("circle the Save button", "Okay, highlight the Help link please."):
         assert complete_command(t), t
@@ -882,6 +889,56 @@ def test_phrase_rules():
 
 
     assert _dangling("open the") and not _dangling("turn it on") and not _dangling("Open Mail.")
+
+
+@pytest.mark.parametrize("text", ["wait", "hold on", "free fall stop", "scroll down no stop", "click harbor no wait stop",
+                                  "click harbor stop", "circle harbor stop", "click harbor wait", "hold on hold on",
+                                  "circle harbor stop it", "circle harbor cancel", "click harbor stop it", "scroll down wait please"])
+def test_no_stop_waits_for_the_addressee_check(text):
+    async def go():
+        w = World(busy=True, directed=False)
+        await w.say(text)
+        await w.quiet(1200)
+        await w.settle()
+        return w
+
+    w = run(go())
+    assert ("confirmed", "stop", 1) in w.interrupts() and w.speech.outcomes == {"stop": 1}
+
+
+@pytest.mark.parametrize("text,busy", [("click harbor stop", False), ("click the stop", True), ("click stop", True),
+                                       ("click the stop button", True), ("find the bus stop", True), ("wait for me", True),
+                                       ("click wait", True), ("circle harbor stop", False), ("mark the stop", True)])
+def test_a_request_that_only_looks_like_a_stop_is_kept(text, busy):
+    async def go():
+        w = World(busy=busy)
+        await w.say(text)
+        await w.quiet(1200)
+        await w.settle()
+        return w
+
+    w = run(go())
+    assert w.ends() == [("final", text)] and w.updates[-1].complete
+
+
+def test_wait_in_the_middle_of_a_sentence_drops_nothing():
+    async def go():
+        w = World(busy=True, every_ms=40)  # decodes fast enough to hear "wait" alone twice
+        await w.say("wait the other button")
+        await w.quiet(1200)
+        await w.settle()
+        return w
+
+    w = run(go())
+    assert w.ends() == [("final", "wait the other button")]
+
+
+def test_a_final_that_runs_words_together_keeps_the_spaces_of_the_partial():
+    assert _respaced("No clicksaddle.", "No click saddle.") == "No click saddle."
+    for final, partial in (("No click saddle.", "No clicksaddle."), ("Click YouTube.", "Click You Tube."),
+                           ("Open Dropbox.", "Open Drop box."), ("Click Save.", "Click Safe."), ("Click Save.", ""),
+                           ("Don't click Save.", "Click Save.")):
+        assert _respaced(final, partial) == final
 
 
 def test_bad_timings_are_rejected():
