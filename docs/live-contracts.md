@@ -228,9 +228,11 @@ microphone -> LocalSpeechStream -> FastCommandParser -> LocalTargetResolver -> T
 - Until checkpoint I2, frames and sound carry their arrival time (`basis=receipt`) with an
   assumed uncertainty of 200 ms.
 
-To turn it on, set `live_fast_commands = true` in the Freefall config or use the app's
-setting. It needs a `local:` Live provider and a decider that checks speech. To roll
-back, set it to `false`: a running session changes at once, and Live goes on without it.
+It needs a `local:` Live provider and a decider that checks speech. In the Mac app, only
+the app's own switch counts: the app sends its settings when it connects, and they replace
+the config. Switching it off changes a running session at once, and Live goes on without it.
+For a client that sends no settings, such as a test runner, use `live_fast_commands = true`
+in the config or `FREEFALL_LIVE_FAST_COMMANDS=true`. That needs a restart of the brain.
 
 ## Trace
 
