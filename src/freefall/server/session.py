@@ -268,7 +268,8 @@ class Session:
             header=c.Header(session=self.id, source=c.Source.SCREEN, seq=f.seq, span=c.Span(start_us=at, end_us=at),
                             uncertainty_us=RECEIPT_UNCERTAINTY_US, basis=c.Basis.RECEIPT, received_us=at),
             width=f.width, height=f.height, display_id=m.get("display") or 0,
-            geometry_rev=self.geometry_rev, target_rev=self.target_rev)
+            geometry_rev=self.geometry_rev,
+            target_rev=known[1].target_rev if known else self.target_rev)  # late metadata does not renew a picture
         self.frame_refs[f.seq] = place, ref
         while len(self.frame_refs) > 64:
             del self.frame_refs[next(iter(self.frame_refs))]

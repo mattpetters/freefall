@@ -464,6 +464,118 @@ def test_lost_microphone_audio_is_a_gap_and_not_a_command(live):
     assert "discontinuity" in app.trace()
 
 
+async def delegate(app):
+    """Let the planner hand over a task that then runs until somebody ends it."""
+    async def plan(brain, task):
+        await asyncio.sleep(60)
+    app.s.plan = plan
+    app.answers = [call("task", op="delegate", text="sort the files"), {"content": "Started."}]
+    await app.say("sort my files and then tell me about it")
+    assert not app.s.job.done()
+
+
+@pytest.mark.parametrize("how", ["takeover", "spoken stop"])
+def test_a_stop_during_a_delegated_task_does_not_wake_the_planner(live, how):
+    async def scenario(app):
+        await delegate(app)
+        app.answers, before = [call(lines=["click 140 110"])], len(app.asked)
+        if how == "takeover":
+            await app.tell("computer.input.nack", scope="user-input", cmd_ids=[], released=[])
+        else:
+            await app.say("stop", wait=False)
+        await app.until(app.s.job.done)
+        await asyncio.sleep(0.3)
+        assert len(app.asked) == before and not app.s.live.watchers
+
+    assert not live(scenario).commands()
+
+
+def test_a_command_during_a_delegated_task_says_why_it_was_not_done(live):
+    async def scenario(app):
+        await delegate(app)
+        await app.say("click Save")
+        assert not app.s.job.done()  # a correction does not end the task
+
+    app = live(scenario)
+    assert not app.commands() and "delegated task is running" in app.notices()[-1]
+
+
+def test_a_declined_command_says_so(live):
+    async def scenario(app):
+        app.approve = False
+        await app.say("click Save")
+
+    app = live(risky(scenario))
+    assert not app.commands() and "not approved" in app.notices()[-1]
+
+
+@pytest.mark.parametrize("words", ["click Save", "scroll down"])
+def test_an_app_switch_blocks_input_before_a_new_frame_arrives(live, words):
+    async def scenario(app):
+        await app.tell("client.state", frontmost_app="Notes")
+        app.frame()
+        app.approve = None
+        await app.say(words, wait=False)
+        await app.until(lambda: app.of("confirm.request"))
+        app.screen.cancel()
+        app.elements = []
+        await app.tell("client.state", frontmost_app="Mail")
+        app.approve = True
+        await app.tell("confirm.reply", confirm_id=app.of("confirm.request")[0]["confirm_id"], approved=True)
+        await app.idle()
+
+    app = live(risky(scenario))
+    assert not app.commands() and "Nothing was sent" in app.notices()[-1]
+
+
+@pytest.mark.parametrize("sent", [False, True])
+def test_an_unexpected_error_is_told_and_counted(live, sent):
+    async def scenario(app):
+        async def fail(*args):
+            raise ValueError("waiting for a fresh frame")
+        if sent:
+            app.s.live._reacted = fail
+        else:
+            app.s.fresh = fail
+        await app.say("scroll down")
+        assert app.s.live.metrics.errors == ["ValueError"]
+
+    app = live(scenario)
+    assert len(app.commands()) == sent
+    assert ("after I sent that" if sent else "Nothing was sent") in app.notices()[-1]
+
+
+@pytest.mark.parametrize("request_, answer", [("click the", "Save"), ("click Delete", "the left one")])
+def test_an_answer_reaches_the_planner_with_its_request(live, request_, answer):
+    async def scenario(app):
+        await app.say(request_)
+        assert not app.asked
+        await app.say(answer)
+
+    said = json.dumps(live(scenario).asked[0])
+    assert f"Original request: {request_}" in said and f"Clarification: {answer}" in said
+
+
+@pytest.mark.parametrize("next_", ["never mind", "click Save", "don't click Save"])
+def test_a_question_ends_with_a_stop_or_a_whole_request(live, next_):
+    async def scenario(app):
+        await app.say("click the")
+        assert app.backend.pending_question() == "click the"
+        await app.say(next_)
+        assert app.backend.pending_question() == ""
+
+    assert not live(scenario).asked
+
+
+def test_switching_off_drops_an_open_question(live):
+    async def scenario(app):
+        await app.say("click the")
+        await app.tell("live.settings", rev=2, settings={})
+        assert app.backend.pending_question() == ""
+
+    live(scenario)
+
+
 # ------------------------------------------------------------ switch and rollback
 def test_switched_off_the_old_path_runs_and_nothing_new_is_sent(live):
     async def scenario(app):
