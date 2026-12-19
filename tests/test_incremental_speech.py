@@ -553,6 +553,81 @@ def test_short_words_after_an_early_close(first, rest, outcomes):
     assert run(go()) == outcomes
 
 
+@pytest.mark.parametrize("rest", ["a little more", "a bit more", "a little bit more", "a lot more", "again",
+                                  "just a little", "quite a lot", "a few lines"])
+def test_more_of_the_same_scroll_is_not_a_second_request(rest):
+    async def go():
+        w = World()
+        await w.say("Scroll down")
+        await w.quiet(400)
+        await w.say(rest)
+        await w.quiet(1200)
+        await w.settle()
+        return w.ends()
+
+    assert run(go()) == [("final", "Scroll down"), ("cancelled", "")]
+
+
+def test_a_qualifier_is_kept_when_the_scroll_itself_was_not_accepted():
+    async def go():
+        w = World()
+
+        async def directed(text):
+            return text != "scroll down"
+        w.speech.directed = directed
+        await w.say("scroll down")
+        await w.quiet(400)
+        await w.say("in the sidebar")
+        await w.quiet(1200)
+        await w.settle()
+        return w.ends()
+
+    assert run(go())[-1] == ("final", "scroll down in the sidebar")
+
+
+@pytest.mark.parametrize("gap,finals", [(720, 1), (900, 2)])
+def test_more_after_a_whole_pause_scrolls_again(gap, finals):
+    async def go():
+        w = World()
+        await w.say("scroll down")
+        await w.quiet(gap)
+        await w.say("more")
+        await w.quiet(1200)
+        await w.settle()
+        return w.speech.outcomes["final"]
+
+    assert run(go()) == finals
+
+
+@pytest.mark.parametrize("gap,rest", [
+    (900, "Circle Cancel."), (900, "Delete it."), (900, "now close the window"), (400, "Circle Cancel."),
+    (400, "What does it do?")])
+def test_an_early_mark_does_not_swallow_the_next_request(gap, rest):
+    async def go():
+        w = World()
+        await w.say("Circle the Save button.")
+        await w.quiet(gap)
+        await w.say(rest)
+        await w.quiet(1200)
+        await w.settle()
+        return w.ends()
+
+    assert run(go()) == [("final", "Circle the Save button."), ("final", rest)]
+
+
+def test_a_mark_that_goes_on_keeps_its_sentence_break():
+    async def go():
+        w = World()
+        await w.say("Circle the Save button.")
+        await w.quiet(400)
+        await w.say("on the left")
+        await w.quiet(1200)
+        await w.settle()
+        return w.ends()
+
+    assert run(go())[-1] == ("final", "Circle the Save button. on the left")
+
+
 def test_button_stop_between_a_command_and_its_continuation():
     async def go():
         w = World()
@@ -730,10 +805,12 @@ def test_phrase_rules():
         assert not is_stop(t) and not retracts(t), t
     for t in ("Scroll… actually stop.", "scroll actually stop", "open settings, no, never mind", "scroll down. No stop!",
               "scroll down, wait stop", "Scroll down. Stop.", "Scroll down, stop.", "Scroll down stop",
-              "Click Save, stop.", "scroll down please stop scrolling"):
+              "Click Save, stop.", "scroll down please stop scrolling",
+              "Okay scroll down stop", "Scroll down a lot stop", "scroll down five lines stop"):
         assert retracts(t), t
     for t in ("find a route with no stop", "Find a route, no stop.", "click no cancel", "scroll down wait stop",
-              "Did it actually stop?", "book a non-stop"):
+              "Did it actually stop?", "book a non-stop",
+              "scroll down in the bus stop"):
         assert not retracts(t), t
     assert unclear("click no cancel") and unclear("scroll down wait stop") and not unclear("a route with no stop")
     assert is_stop("Stop the task.") and is_stop("cancel that task") and not is_stop("stop the task manager")
