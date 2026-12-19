@@ -325,6 +325,7 @@ PLANNER = [
     "Tell me when the download finishes and then open it.", "Tell me when the light turns red and click Save.",
     "Tell me when the light turns red. Then click Save.", "Tell me when the light turns red. Click Save.",
     "Tell me when the light turns red: click Save.", "Tell me when the download finishes - open it",
+    "Tell me when the download finishes -- click Save",
     "Tell me when the download finishes — click Save", "Tell me when the light turns red, click Save.", "Watch for the dialog and click OK.",
     "Tell me when the light is red and green.", "Cancel the watch order on Amazon.", "Stop listening to the music.",
     "Stop watching the video and close the tab.", "Stop watching and click Save.", "Stop watching the video.",
