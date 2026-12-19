@@ -122,7 +122,7 @@ MARKS = {"circle", "box", "arrow", "underline", "text", "clear"}
 MIC_UNCERTAINTY_US = 200_000  # arrival time, not capture time, until timed media (I2)
 FRAME_LAG_US = 300_000  # a frame may land between finding the target again and the last check
 SPEAKING_WAIT_S = 10.0  # how long ready input waits for the user to finish speaking
-TASK_WAIT_S = 30.0  # the same for a delegated task, which ends when a command fails
+TASK_WAIT_S = 30.0  # the same for a delegated task: SessionBrain stops its run when a command fails
 REACT_S = 1.5  # how long the screen may take to react to one action
 ATTEMPTS = 3  # nothing was sent by a refused attempt, so trying again is safe
 TURN: ContextVar[int | None] = ContextVar("live_turn", default=None)  # generation of the running tool call
@@ -440,12 +440,12 @@ class LiveAgent:
             if ticket:
                 ticket.reason = c.Reason.STALE_GENERATION
             return "superseded" if ticket else None
-        if not await self._quiet(SPEAKING_WAIT_S if ticket else TASK_WAIT_S):
-            if ticket:
-                ticket.reason = c.Reason.TIMEOUT
+        quiet = await self._quiet(SPEAKING_WAIT_S if ticket else TASK_WAIT_S)
+        if ticket is None:  # switched off during the wait: nothing holds it back any more
+            return None if quiet or not self.fast else "paused"
+        if not quiet:
+            ticket.reason = c.Reason.TIMEOUT
             return "paused"
-        if ticket is None:
-            return None
         await ticket.prepare()
         await self._publish()  # the app must know this generation before its first command
         no = ticket.refusal()
