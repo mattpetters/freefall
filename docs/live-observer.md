@@ -20,32 +20,35 @@ The code is `src/freefall/live/watch.py`. The user sets the question by voice:
 
 | The user says | What happens |
 |---|---|
-| "Tell me when the light turns red" | The observer is asked once a second: `Is this true now? "the light is red"`. The answers are yes and no. |
-| "Mark it when the music starts" | The same, with "the music is playing". |
+| "Tell me when ...", "Let me know when ...", "Mark it when ...", "Notify me when ...", "Watch for ...", "Listen for ..." | Everything after these words is the statement. The observer is asked once a second, for example: `Is this true now: the light turns red?` The answers are yes and no. |
 | "Did the light turn red just now?" | Freefall answers from the observer's own answers of the last 8 seconds. |
-| "Stop watching" | The request ends. "Stop" also ends it, and so does "stop looking for the light" while the light is watched. "Stop looking for" anything else goes to the planner. |
-| "What did you click just now?", "Did your click work just now?", "Why did that fail just now?" | Not for the observer. These go to the planner, as before. |
-| "Tell me when the meeting is", "... when the song was released" | Asks for a time. This goes to the planner, as before. |
-| "Tell me when it changes", "... turns red and click Save", "... blinks three times" | Freefall says that it cannot watch for that. It starts nothing. |
+| "Stop watching", "Stop listening", "Cancel the watch", "Stop watch", with any words after them | The request ends. "Stop" also ends it. |
+| Anything else | It goes where it went before, normally to the planner. |
 
-**The choice.** Every question has the same two answers, yes and no. A short list of verbs in `watch.py` changes
-the user's sentence into a statement that one picture, or one second of sound, can show. No model does this
-step. Change, comparison, count, order, duration and double conditions do not fit, so Freefall refuses them in words.
-It knows them from a list of words, such as "louder" or "twice". "The lower light turns red" is accepted, because
-"lower" only names the light there. A comparison with a word that is not on the list gets
-through, and is then watched as if one look could show it. Freefall always shows the statement, so the user can see this.
-"Click Save when the light turns red" is not a request for the observer. It goes to the planner, as before.
+**The choice.** Every question has the same two answers, yes and no, and holds the user's own words. Freefall does not judge
+whether one look can answer it. An earlier version did, with lists of words. Each list took ordinary sentences away
+from the planner or refused clear requests, so the lists are gone. Do not add them again.
 
 Rules:
 
-- A sentence goes to the planner, as before, unless it clearly is a watch request or a question about what was seen or
-  heard. Questions with "you", "your", "I" or "my" are about somebody's work, except "did you see it?".
-- One request at a time. A new one replaces the old one. It ends after 5 minutes, or 1 minute after the first yes.
+- A request starts only with one of the phrases above, at the start of the sentence ("Hey Freefall" and "can you" may come
+  first). "Click Save when the light turns red" goes to the planner.
+- The end phrases work only while a request runs, or in the minute after its notice. "Stop looking for ..." is never one.
+- A question about the last seconds must name them ("just now", "a few seconds ago"), start with did, was, were, has or
+  have, and use only content words of the watched statement. Every other question goes to the planner.
+- One request at a time. A new one replaces the old one. It ends after 5 minutes, or 1 minute after the notice.
 - The first yes is reported once, with the time since then if that is 2 seconds or more.
-- A question about the last seconds counts only answers to the same statement, and only clear ones. "Not that I
-  saw" also says how often Freefall looked. If the question is about something that nobody watched, Freefall says so.
+- An answer about the last seconds counts only clear answers to the same statement, and says the statement again.
 - If the speech check was unsure that the user spoke to Freefall, nothing starts and Freefall asks.
 - Requests with "when I said ..." still go to the screen history.
+
+**Known limits.**
+
+- One look shows one second. A statement about change, comparison, count or order ("the music gets louder", "the light
+  blinks three times") gets weak answers: wrong ones, or none. Freefall does not warn about this.
+- "Tell me when the meeting is" and "tell me when you're done" also start a request, although they mean something else. The text on
+  the screen shows what Freefall watches for. Say "stop watching" to end it.
+- "Did you see it?" does not name the watched thing, so it goes to the planner.
 
 **What appears on the screen.** Nothing is spoken.
 
@@ -55,7 +58,7 @@ Rules:
 | The next sudden sound from the app (app audio without the observer) | Yes, the same frame | Yes |
 | No, "unknown", an unsure answer | No | No |
 | The answer to "did ... just now?" | No | Yes |
-| Request accepted, refused, ended or expired. Server missing or not answering | No | Yes |
+| Request accepted, ended or expired. Server missing or not answering | No | Yes |
 
 The frame is around the whole picture because the observer cannot say where something is.
 
@@ -65,7 +68,7 @@ own statement, never words of the model. Observer answers do not go to the plann
 **Sound.** With `live_playback` on and running, the observer hears the target app. Otherwise it hears the microphone.
 It never hears both. If the target app sends no sound for 1.5 s, the observer goes on with pictures alone.
 App audio goes to the observer and to the sound cue (`acoustics.py`), and nowhere else.
-With `live_playback` on and no observer, only "when the music starts" and similar requests work. Freefall then marks
+With `live_playback` on and no observer, only "listen for ..." works. Freefall then marks
 the next sudden sound, and says that it cannot tell what kind of sound it is.
 
 **When it forgets.** On another app in front (without a target app) or another display, the memory is cleared, and the observer drops all media
