@@ -20,6 +20,7 @@ from freefall.live.base import LiveEvent
 from freefall.live.local import LocalLiveBackend, corrects
 from freefall.live.trace import read_trace
 from freefall.server.session import HEADER, Session
+from live_fixtures import run_idle
 from test_live import silence, tone
 
 APP_CAPS = ["ax.query", "live", "live.bindFrame", "live.settings.v1", "live.dispatchFence.v1"]
@@ -177,7 +178,7 @@ def live(tmp_path, monkeypatch):
             finally:
                 await app.end()
             return app
-        return asyncio.run(asyncio.wait_for(main(), 40))
+        return run_idle(monkeypatch, main())
     return run
 
 

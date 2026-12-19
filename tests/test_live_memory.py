@@ -1,5 +1,6 @@
 """Screen history in Live (`live_timeline`, checkpoint I2), through the real binary media path.
 
+Time is simulated (`run_idle`), so the load of the machine does not matter.
 The app here has a clock of its own and stamps media as the Mac app does: sound when it is
 sent, frames after encoding. Speech is a tone with scripted words. No model, microphone or screen.
 """
@@ -17,7 +18,7 @@ from freefall.live.history import ScreenHistory, is_bookmark, past
 from freefall.live.timeline import Timeline
 from freefall.live.trace import read_trace
 from freefall.server.session import HEADER, Session
-from live_fixtures import FakeClock
+from live_fixtures import FakeClock, run_idle
 from test_live import tone
 from test_live_fast_loop import DELETE, SAVE, App, button_at
 
@@ -95,7 +96,7 @@ def mac(tmp_path, monkeypatch):
             finally:
                 await app.end()
             return app
-        return asyncio.run(asyncio.wait_for(main(), 40))
+        return run_idle(monkeypatch, main())
     return run
 
 
