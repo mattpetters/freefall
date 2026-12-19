@@ -168,16 +168,19 @@ async def main(args):
     result["flash_200ms"] = score(got, n, lambda e: "red" if red(frame_us(e, 4)) else "blue")
     result["flash_200ms"]["flashes_seen"] = sum(isinstance(e, c.Evidence) and e.value == "red" for _, e in got)
 
+    if args.pid:
+        result["server_memory"] = footprint(args.pid)
+    print(json.dumps(result, indent=2), flush=True)  # before the planner, which may fail
     if args.planner_url:
         alone = await planner_ms(args)
         busy = asyncio.create_task(trial(args, PANEL, list(COLORS), 600, lambda us: "red"))
         await asyncio.sleep(2)
-        shared = await planner_ms(args)
-        busy.cancel()
-        result["planner"] = {"alone": alone, "with_observer": shared}
-    if args.pid:
-        result["server_memory"] = footprint(args.pid)
-    print(json.dumps(result, indent=2))
+        try:
+            shared = await planner_ms(args)
+        finally:
+            busy.cancel()
+            await asyncio.gather(busy, return_exceptions=True)
+        print(json.dumps({"planner": {"alone": alone, "with_observer": shared}}, indent=2))
 
 
 if __name__ == "__main__":

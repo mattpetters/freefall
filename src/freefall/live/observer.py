@@ -16,6 +16,7 @@ import ctypes
 import io
 import json
 import math
+import re
 import sys
 import wave
 from collections import deque
@@ -52,6 +53,7 @@ CLOCK_JUMP_US = 200_000
 MAX_JPEG = 4_000_000
 MAX_REPLY = 256_000
 UNKNOWN = "unknown"
+SPECIAL = re.compile(r"<\|[a-z_]{1,32}\|>")  # MiniCPM-o ends answers with <|tts_eos|>
 _BASES = list(Basis)  # best first
 
 Observation = Evidence | Abstention | Loss
@@ -337,7 +339,7 @@ class Observer:
         now = self.clock.now_us()
         if now >= expires_us:
             return no(Reason.EXPIRED)
-        answer = reply.text.strip().rstrip(".").casefold()
+        answer = SPECIAL.sub("", reply.text).strip().rstrip(".").casefold()
         if answer == UNKNOWN:
             return no(Reason.LOW_CONFIDENCE)
         if answer not in self.choices:

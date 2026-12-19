@@ -1,8 +1,9 @@
 # Local audiovisual observer (experimental)
 
-**Status: no real model run yet. Keep it off.** The adapter, the replay and the
-trial script work with synthetic media and a fake server. MiniCPM-o 4.5 has not
-been loaded, so its speed, accuracy and memory use here are unknown.
+**Status: measured once on synthetic media (2026-12-18). Keep it off.** It
+answered every color question correctly in about 0.2 s. It gave no benefit that
+the screen history and sound cues do not already give. Its cost to the planner
+has not been measured yet.
 
 The observer shows a local model one JPEG, and optionally one second of audio,
 once a second. It asks one question with a fixed list of answers. Each answer
@@ -103,6 +104,29 @@ scripts/live_observer/serve.sh run DIR     # 127.0.0.1:18791, stop with Control-
 ```
 
 To remove it, stop the server and delete `DIR`.
+
+## Results (2026-12-18, M5 Max, 128 GB)
+
+MiniCPM-o 4.5 4-bit served from the external drive (`/Volumes/seagate2tb`).
+30 one-second windows per trial, synthetic 1280 × 800 JPEGs and 24 kHz app audio.
+Raw output is in the bullpen briefs folder: `BP-7-measure-2.json`.
+
+| Measure | Result |
+|---|---|
+| First start, external drive, nothing cached | Ready after about 10 min 20 s. 156 s of that was loading weights. The rest was first-time Python imports from the drive. |
+| Restart right after, files cached | `/health` said ready after 2.3 s. No request was sent to confirm it. |
+| First answer | 292 ms after its window ended |
+| Color of a large square, 4 choices | 30 of 30 right. Median 201 ms, 95th percentile 213 ms. |
+| Tone or silence, 1 s of app audio with a frame | 16 answered, all right. 14 dropped as unsure. |
+| 200 ms red flash, frames at 4 per second | 30 of 30 right about the frame it saw. It saw 6 of 30 flashes, as one frame a second predicts. |
+| Server memory | 6.4 GB now, 8.06 GB peak |
+| Media written to disk | None found under the temporary folders or the server folder. |
+| Planner slowdown | Not measured. The Qwen4 server crashed before the first planner request returned. |
+
+The dropped sound answers were correct but unsure. For example, a silent second
+got "silence" with probability 0.54, under the 0.6 limit. The model also ends
+each answer with `<|tts_eos|>`, which the observer removes before it matches
+the answer.
 
 ## Measuring
 
