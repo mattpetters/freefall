@@ -137,6 +137,7 @@ class Ticket:
         self.speech, self.intent, self.proposal = speech, intent, proposal
         self.reason: c.Reason | None = None  # why it was refused
         self.sent_t = 0.0
+        self.target_rev = agent.s.target_rev  # the front app this was meant for
 
     async def prepare(self) -> None:
         """What has to be asked again. This may wait, so it decides nothing except a refusal."""
@@ -179,6 +180,9 @@ class Ticket:
                 if no is None and (state.newest is None  # an untargeted scroll also needs a live screen
                                    or state.now_us - state.newest.header.span.end_us > c.MAX_FRAME_AGE_US):
                     no = c.Abstention(reason=c.Reason.EXPIRED)
+                # The app reports a switch before it sends a frame of the new front app.
+                if no is None and not self.target_rev == state.newest.target_rev == s.target_rev:
+                    no = c.Abstention(reason=c.Reason.TARGET_CHANGED)
                 self.reason = no.reason if no else None
             self.sent_t = s.clock.now()
         return self.reason
@@ -346,7 +350,11 @@ class LiveAgent:
             if getattr(self.backend, "cues_enabled", False):
                 self.backend.stop_input()
             return
+        for t in self.watchers:  # the note about a delegated task would start the planner
+            t.cancel()
         if heard:
+            self.backend.cancel_turn()
+            self.backend.clarification = None
             self.backend.disarm()
         else:
             self.backend.stop_input()
@@ -385,6 +393,7 @@ class LiveAgent:
         for t in work:
             t.cancel()
         self.backend.cancel_turn()
+        self.backend.clarification = None
         await asyncio.gather(*work, return_exceptions=True)  # before the checks go away with the switch
         if on:
             self.fast = True
@@ -532,6 +541,8 @@ class LiveAgent:
             self.backend.plan(speech.text, speech.generation)  # shows the transcript once it is accepted
             return
         self.user_text = speech.text
+        if isinstance(intent, c.Intent) or intent.reason is not c.Reason.INCOMPLETE:
+            self.backend.clarification = None  # a whole request, so no answer to an earlier question
         await s.emit("live.transcript", role="user", text=speech.text[-400:], final=True)
         if isinstance(intent, c.Intent):
             t = asyncio.create_task(self._run_fast(speech, intent))
@@ -544,7 +555,18 @@ class LiveAgent:
             await self._notice(ASK_DETAIL)
 
     async def _run_fast(self, speech: c.SpeechUpdate, intent: c.Intent) -> None:
-        """Do one simple command. It acts at most once: only a refused attempt is repeated."""
+        """Do one simple command, and never end without a word."""
+        self.sending: Ticket | None = None
+        try:
+            await self._do_fast(speech, intent)
+        except Exception as exc:
+            self.metrics.errors.append(type(exc).__name__)  # its message could quote a label
+            sent = self.sending and self.sending.sent_t and self.sending.reason is None
+            await self._notice("Something went wrong after I sent that. Check the screen before you ask again." if sent
+                               else "Something went wrong. Nothing was sent. Please ask again.")
+
+    async def _do_fast(self, speech: c.SpeechUpdate, intent: c.Intent) -> None:
+        """It acts at most once: only a refused attempt is repeated."""
         s, kind = self.s, intent.kind
         async with self.act_lock:
             if kind is not c.IntentKind.MARK and not await s.reconcile():
@@ -561,11 +583,12 @@ class LiveAgent:
                             await asyncio.sleep(0.05)  # the screen moved on while we looked
                             continue
                         if reason is c.Reason.AMBIGUOUS:
+                            self.backend.ask(speech.text)
                             await self._notice(f"I see {n} matches for that. Which one do you mean?")
                             return
                         break
                     found = True
-                ticket = Ticket(self, speech.generation, speech, intent, proposal)
+                ticket = self.sending = Ticket(self, speech.generation, speech, intent, proposal)
                 if kind is c.IntentKind.MARK:
                     if await self.clear_to_send(ticket) is None:
                         await self._mark(ticket.proposal)
@@ -628,6 +651,12 @@ class LiveAgent:
             if ticket.reason is None:
                 if status.endswith(("(error: paused)", "(error: superseded)")):  # the app's own last check
                     ticket.reason = c.Reason.PAUSED if "paused" in status else c.Reason.STALE_GENERATION
+                elif status.startswith("busy: "):
+                    await self._notice("A delegated task is running, so nothing was sent. Say stop to end it, then ask again.")
+                elif status.endswith("(not confirmed))"):
+                    await self._notice("That was not approved, so nothing was sent.")
+                elif "denied: " in status:
+                    await self._notice("The safety check blocked that. Nothing was sent.")
                 else:
                     self.metrics.errors.append("fast command not done")
                     await self._notice("The app did not confirm that. Check the screen before you ask again." if s.unsettled
