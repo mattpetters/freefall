@@ -48,13 +48,15 @@ import Testing
     @Test func axResultEncodesElementsInFramePixels() throws {
         let r = AXResult(queryID: "ax_1", app: "FixtureApp", elements: [
             AXElementInfo(role: "AXTextField", placeholder: "Search", id: "search-field", x: 907, y: 558, w: 259, h: 20),
-        ], windows: [[900, 500, 420, 340]], frame: [1280, 831])
+        ], windows: [[900, 500, 420, 340]], frame: [1280, 831], windowID: 41)
         let v = try JSONValue.from(r)
         let env = Envelope(type: EventType.axResult, ts: 2, data: v)
         let back = try Envelope.decode(try env.encoded()).payload(AXResult.self)
         #expect(back == r)
         #expect(try env.encoded().contains("\"placeholder\":\"Search\""))
-        #expect(back.windows == [[900, 500, 420, 340]])
+        #expect(back.windows == [[900, 500, 420, 340]] && back.window_id == 41)
+        let table = AXElements(table: "e1", frameSeq: 9, frame: [10, 10], elements: nil, unchanged: true, windowID: 0)
+        #expect(try Envelope(type: EventType.axElements, ts: 2, data: JSONValue.from(table)).encoded().contains("\"window_id\":0"))
         #expect(try !env.encoded().contains("\"title\""))  // nil fields are omitted
     }
 
