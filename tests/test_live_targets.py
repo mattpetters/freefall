@@ -181,12 +181,18 @@ def test_ocr_needs_an_approved_crop_and_cannot_identify_a_field():
     assert Screen(snap(region=CROP), ocr=[line("Search")]).propose("click the search field").reason is R.MISSING
 
 
-@pytest.mark.parametrize("labels,hit", [(["No", "No thanks"], "No thanks"), (["No thanks"], "No thanks"), (["No"], "No")])
-def test_a_polite_ending_may_be_part_of_the_label(labels, hit):
+@pytest.mark.parametrize("said,labels,hit", [
+    ("No thanks", ["No", "No thanks"], "No thanks"), ("No, thanks.", ["No thanks"], "No thanks"),
+    ("No thanks", ["No"], None), ("Save thanks", ["Save"], "Save")])
+def test_a_polite_ending_may_be_part_of_the_label(said, labels, hit):
     els = [button(name, 200 + 200 * n) for n, name in enumerate(labels)]
-    assert Screen(snap(*els)).propose("click No thanks").identity.split(targets.SEP)[2] == hit
     ocr = [line(name, 300 + 100 * n) for n, name in enumerate(labels)]
-    assert Screen(snap(region=CROP), ocr=ocr).propose("click No, thanks.").identity.split(targets.SEP)[2] == hit
+    for screen in (Screen(snap(*els)), Screen(snap(region=CROP), ocr=ocr)):
+        got = screen.propose(f"click {said}")
+        if hit is None:
+            assert got.reason is R.MISSING
+        else:
+            assert got.identity.split(targets.SEP)[2] == hit
 
 
 def test_an_ambiguous_full_label_does_not_fall_back_to_a_shorter_one():

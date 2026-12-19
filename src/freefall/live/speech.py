@@ -26,8 +26,9 @@ from typing import AsyncIterator, Awaitable, Callable
 
 from ..audio.stt import STT, RollingDecoder
 from ..audio.vad import EnergyVAD, VADEvent
-from .contracts import (MEDIA_RATE, AudioRef, Clock, ContractError, Header, Interruption, InterruptKind,
+from .contracts import (MEDIA_RATE, AudioRef, Clock, ContractError, Header, IntentKind, Interruption, InterruptKind,
                         InterruptState, Loss, LossReason, Source, Span, SpeechState, SpeechUpdate)
+from .fast_commands import LEAD, request
 
 NOISE = re.compile(r"^\W*$|^\s*[\[(].*[\])]\s*$")  # "", "...", "[BLANK_AUDIO]", "(music)"
 NOISE_S = 1.5  # this much sound without a word is noise, not a slow start
@@ -35,7 +36,7 @@ MAX_WAITING = 3  # ended utterances not yet understood
 MAX_EVENTS = 256  # unread events, over a minute of constant talk
 MAX_TEXT = 4000  # contract limit. Twenty seconds of speech is far shorter.
 
-_STOP = r"(?:stop|halt|abort|cancel|never ?mind)(?: (?:stop|it|that|this|now|right now|please|everything|scrolling))*"
+_STOP = r"(?:stop|halt|abort|cancel|never ?mind)(?: (?:stop|it|that|this|now|right now|please|everything|scrolling|(?:the|this|that) task))*"
 _WHOLE_STOP = re.compile(rf"(?:(?:ok|okay|hey|oh|please|no|wait|actually) )*{_STOP}")
 _ACTUALLY_STOP = re.compile(rf".*\bactually {_STOP}")
 _ENDS_IN_STOP = re.compile(rf"(?:.* )?{_STOP}")
@@ -49,6 +50,14 @@ _COMPLETE = re.compile(
     rf"(?:please )?(?:(?:scroll|page) (?:up|down){_AMOUNT}|scroll (?:left|right){_AMOUNT}|zoom (?:in|out){_AMOUNT}"
     rf"|go (?:back|forward)|(?:next|previous) (?:tab|page)|pause|resume|mute|unmute"
     rf"|volume (?:up|down)|turn it (?:up|down){_AMOUNT})(?: please)?")
+# "Scroll down stop": no break, so only a whole command may come before the stop.
+_COMMAND_STOP = re.compile(rf"(?:{_COMPLETE.pattern}) {_STOP}")
+# More of the scroll before it ("scroll down" + "a little more"), in words the grammar may not know.
+_AMOUNTS = re.compile(r"(?:please )?(?:scroll|page) (?:up|down|left|right)"
+                      r"(?: (?:just|quite|some|much|more|again|slightly|further|please|bit|lines?|a (?:bit|lot|little|tiny|few)))+")
+# A mark that ends in one of these nouns closes early: "circle the Save" may still grow into
+# "Save draft button". "tab", "menu", "bar" and "box" can grow too ("tab bar", "menu item").
+_MARK_NOUNS = {"button", "link", "field", "checkbox"}
 _MORE = re.compile(r"(?:[,;:…–—-]|\.\.)\s*$")
 
 
@@ -64,17 +73,28 @@ def is_stop(text: str) -> bool:
 def retracts(text: str) -> bool:
     """The utterance takes itself back: "scroll... actually stop", "scroll down, no, stop".
 
-    "No" and "wait" need a break in the transcript. "A route with no stop" is a request.
+    "No" and "wait" need a break in the transcript. "A route with no stop" is a request, and
+    so is "a route, no stop".
     """
     if text.rstrip().endswith("?"):
         return False
-    if _ACTUALLY_STOP.fullmatch(_words(text)):
+    if _ACTUALLY_STOP.fullmatch(_words(text)) or _command_then_stop(_words(text)):
         return True
     parts = _BREAK.split(text)  # clause, break, clause, ...
     for i in range(2, len(parts), 2):
         rest = _words(" ".join(parts[i::2]))
-        if _WHOLE_STOP.fullmatch(rest) and (parts[i - 1].strip() != "," or rest.startswith("wait ")
+        if _WHOLE_STOP.fullmatch(rest) and (parts[i - 1].strip() != "," or rest.startswith("wait ") or "no" not in rest.split()
                                             or _words(parts[i - 2]).split(" ")[-1] in {"no", "wait"}):
+            return True
+    return False
+
+
+def _command_then_stop(words: str) -> bool:
+    """"Okay scroll down a lot stop". A scroll with a place is left out: "... in the bus stop"."""
+    for gap in re.finditer(rf" (?={_STOP}$)", words):
+        head = words[:gap.start()]
+        r = request(head)
+        if _COMPLETE.fullmatch(LEAD.sub("", head)) or (r and r[0] is IntentKind.SCROLL and not r[1]):
             return True
     return False
 
@@ -88,14 +108,30 @@ def stands_alone(text: str) -> bool:
     """Speech right after an early close that starts a request of its own ("open mail"), unlike
     "to the bottom". Deleting, closing or sending is left out: those keep the words before them."""
     words = [w for w in _words(text).split(" ") if w not in {"please", "now", "and", "then", "ok", "okay"}]
+    if len(words) > 1 and (text.rstrip().endswith("?") or words[0] in {"what", "why", "how", "who", "does", "is", "are", "can"}):
+        return True
     return complete_command(text) or (len(words) > 1 and words[0] in {
-        "open", "launch", "click", "press", "type", "search", "find", "show", "go", "switch", "select",
+        "circle", "mark", "point", "open", "launch", "click", "press", "type", "search", "find", "show", "go", "switch", "select",
         "highlight", "play", "scroll", "zoom"})
 
 
 def complete_command(text: str) -> bool:
     """Safe to act on after a short pause. A trailing comma or dots mean more is coming."""
-    return not _MORE.search(text) and _COMPLETE.fullmatch(_words(text)) is not None
+    if _MORE.search(text):
+        return False
+    if _COMPLETE.fullmatch(_words(text)):
+        return True
+    # A mark sends no input, so closing early costs little. Clicks keep the long wait.
+    r = request(text)
+    if r is None or r[0] is not IntentKind.MARK:
+        return False
+    name = _words(r[1]).split()
+    return len(name) > 1 and name[-1] in _MARK_NOUNS
+
+
+def _is(kind: IntentKind, text: str) -> bool:
+    r = request(text)
+    return r is not None and r[0] is kind
 
 
 def _agreed(a: str, b: str) -> str:
@@ -138,6 +174,8 @@ class _Utterance:
     tail: bool = False  # the rest of a cut sentence: listen for a stop, never a command
     voiced: bool = True  # a tail opens before we know whether the user goes on
     lead: str = ""  # what was said just before, closed early
+    lead_id: int = 0
+    near: bool = False  # it went on within long_ms, so it may be the same sentence
     ended: bool = False
     task: asyncio.Task | None = None
 
@@ -180,7 +218,9 @@ class LocalSpeechStream:
         self._open: _Utterance | None = None
         # An utterance closed early: its text and when that stops mattering. Speech that starts
         # before then continues it. Empty text: the sentence was dropped, so the rest is a tail.
-        self._lead: tuple[str, int] | None = None
+        # (text, until when, end of its voice, its utterance)
+        self._lead: tuple[str, int, int, int] | None = None
+        self._asked = 0  # the last utterance whose request went out, or added nothing to one that did
         self._order = asyncio.Lock()
 
     # ------------------------------------------------------------------ state
@@ -260,7 +300,10 @@ class LocalSpeechStream:
         u = self._new(voiced)
         lead, self._lead = self._lead, None
         if lead and self._t - voiced < lead[1]:
-            u.lead, u.tail = lead[0], not lead[0]
+            near = self._t - voiced - lead[2] < self.long_ms * 1000
+            # After a whole pause a mark is over, and what follows is a request of its own.
+            if near or not _is(IntentKind.MARK, lead[0]):
+                u.lead, u.tail, u.lead_id, u.near = lead[0], not lead[0], lead[3], near
         self._sync(u)
 
     def _new(self, voiced_us: int = 0) -> _Utterance:
@@ -351,7 +394,7 @@ class LocalSpeechStream:
             return
         self._open = None
         if u.fast_text:
-            self._lead = (self._full(u, u.fast_text), self._t + self.long_ms * 1000)
+            self._lead = (self._full(u, u.fast_text), self._t + self.long_ms * 1000, u.voice_t, u.id)
         u.ended = True
         waiting = [x for x in self._live.values() if x.ended]
         if len(waiting) > MAX_WAITING:
@@ -387,7 +430,16 @@ class LocalSpeechStream:
             if u.lead and _words(text) in {"please", "thanks", "thank you"}:
                 self._cancel(u, "courtesy")  # "scroll down... please" must not scroll twice
                 return
-            text = self._full(u, text)
+            full = self._full(u, text)
+            if (u.near and u.lead_id == self._asked and full != text
+                    and (_is(IntentKind.SCROLL, full) or _AMOUNTS.fullmatch(_words(full)))):
+                # "scroll down... a lot": the scroll was already asked for, so do not send a second one.
+                # ponytail: the amount or place said after the pause is lost. Sending only the
+                # difference needs the agent to know what the first scroll did.
+                self._asked = u.id
+                self._cancel(u, "qualifier")
+                return
+            text = full
             try:
                 ok = await self.directed(text)
             except Exception:
@@ -401,6 +453,7 @@ class LocalSpeechStream:
             if self.busy() or self._final_generation == self._generation:
                 self._confirm(u, InterruptKind.CORRECTION)
             self._final_generation = self._generation
+            self._asked = u.id
             self._sync(u)
             self._send(u, SpeechState.FINAL, text, directed=True, complete=not (_dangling(text) or unclear(text)))
             self.outcomes["final"] += 1
@@ -415,7 +468,11 @@ class LocalSpeechStream:
 
     def _full(self, u: _Utterance, text: str) -> str:
         """The whole sentence when u continues one that was closed early: "stop" + "the music"."""
-        return text if not u.lead or not text or stands_alone(text) else f"{u.lead.rstrip(' .,!…')} {text}"
+        if not u.lead or not text or stands_alone(text):
+            return text
+        # A mark keeps its full stop: if this is a new sentence, the planner can see that.
+        lead = u.lead if _is(IntentKind.MARK, u.lead) else u.lead.rstrip(" .,!…")
+        return f"{lead} {text}"
 
     def _stops(self, u: _Utterance, text: str) -> bool:
         if not text:
@@ -430,7 +487,7 @@ class LocalSpeechStream:
         if self._open is u:
             if quiet and not u.tail:
                 self._open = None
-                self._lead = (self._full(u, u.text), self._t + self.long_ms * 1000)
+                self._lead = (self._full(u, u.text), self._t + self.long_ms * 1000, u.voice_t, u.id)
                 self.vad.reset()
             else:
                 self._cut()
@@ -453,7 +510,7 @@ class LocalSpeechStream:
             self.vad.resume()
             return
         if self._lead:
-            self._lead = ("", self._lead[1])
+            self._lead = ("", self._lead[1], 0, 0)
         self.vad.reset()
 
     def _cancel_all(self, utterances: list[_Utterance], reason: str) -> None:

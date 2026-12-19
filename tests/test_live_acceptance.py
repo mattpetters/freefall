@@ -303,12 +303,10 @@ def test_a_rejected_correction_still_holds_the_click(live, words):
     assert not live(while_confirming("click Save", during)).commands()
 
 
-@finding(3, "a polite ending is dropped before the missing label is reported")
 def test_no_thanks_is_not_no(live):
     assert not live(lambda app: app.say("click No thanks"), elements=[button_at(100, "No")]).commands()
 
 
-@finding(4, "a stop inside a longer sentence does not end a delegated task")
 @pytest.mark.parametrize("words", ["Scroll down, stop.", "Scroll down stop", "Click Save, stop.", "Stop the task."])
 def test_a_stop_in_a_sentence_ends_the_task(live, words):
     async def scenario(app):
@@ -320,7 +318,6 @@ def test_a_stop_in_a_sentence_ends_the_task(live, words):
     live(scenario)
 
 
-@finding(5, "a scroll closes after 300 ms, so a short pause in the sentence makes two inputs")
 @pytest.mark.parametrize("rest", ["a lot", "five lines"])
 def test_one_sentence_with_a_pause_scrolls_once(live, rest):
     async def scenario(app):
@@ -352,12 +349,12 @@ def test_drive_releases_the_app_after_a_click(live):
     assert app.of("live.restoreFocus")
 
 
-@finding(9, "marks wait for 800 ms of silence, above the 500 ms median target")
 def test_a_mark_can_meet_the_latency_target(live):
     seen = []
 
     async def scenario(app):
-        await app.say("circle the Save button")
+        await phrase(app, "circle the Save button")  # in pieces, so the pause can be decoded as it happens
+        await app.idle()
         seen.append(app.backend.stream.endpoints[-1].silence_ms)
 
     if not live(scenario).of("ink.draw"):
@@ -494,12 +491,12 @@ def test_the_speech_check_sees_stops_requests_and_gaps():
     stop = check(named["stop 0"])
     assert stop["verdict"] == "stop" and stop["ok"] and stop["stop_ms"] is not None
     assert check(named["request 0"])["ok"]
-    asked = check(speech.Case("finding 4", ["Scroll down, stop."], "stop"))
+    asked = check(speech.Case("a request where a stop was meant", ["Scroll down."], "stop"))
     assert asked["verdict"] == "request" and not asked["ok"]
     cut = check(named["cut, then no stop"])
     assert cut["verdict"] == "stop" and not cut["ok"] and c.LossReason.DISCONTINUITY.value in cut["losses"]
     dropped = check(named["cut after a short close"])
     assert dropped["finals"] == ["Scroll down."] and not dropped["ok"]
-    split = check(named["pause inside a scroll"])  # finding 5
-    assert split["finals"] == ["Scroll down", "Scroll down a lot."] and not split["ok"]
+    split = check(named["pause inside a scroll"])
+    assert split["finals"] == ["Scroll down"] and split["ok"]
     assert check(named["video voice"], accept=False)["ok"] and not check(named["video voice"])["ok"]

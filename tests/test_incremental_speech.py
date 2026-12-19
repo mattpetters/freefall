@@ -145,6 +145,9 @@ def run(coro):
     ("open google", 200, 900, 900),  # may still grow
     ("scroll down,", 200, 900, 900),  # punctuation says more is coming
     ("close window", 200, 900, 900),  # not on the reversible list
+    ("circle the Save button", 300, 800, 300),
+    ("circle the Save", 300, 800, 800),  # may still grow into "Save draft button"
+    ("click the Save button", 300, 800, 800),  # sends input, so it keeps the long wait
 ])
 def test_endpoint_is_short_only_for_complete_commands(text, short, long, expected):
     async def go():
@@ -186,7 +189,8 @@ def test_prepares_before_the_end_and_gives_exactly_one_final():
 
 
 @pytest.mark.parametrize("first,gap,rest", [
-    ("open", 600, "google chrome"), ("scroll", 500, "down"), ("search for", 700, "blue shoes")])
+    ("open", 600, "google chrome"), ("scroll", 500, "down"), ("search for", 700, "blue shoes"),
+    ("circle the Save", 500, "draft button")])
 def test_mid_clause_pause_stays_one_command(first, gap, rest):
     async def go():
         w = World(short_ms=200, long_ms=900)
@@ -532,7 +536,9 @@ def test_speech_after_an_early_close_is_not_a_command_of_its_own(first, gap, res
 
 @pytest.mark.parametrize("first,rest,outcomes", [
     ("stop", "it please", {"stop": 2}), ("scroll down", "please", {"final": 1, "courtesy": 1}),
-    ("scroll down", "stop", {"final": 1, "stop": 1})])
+    ("scroll down", "stop", {"final": 1, "stop": 1}), ("scroll down", "a lot", {"final": 1, "qualifier": 1}),
+    ("scroll down", "five lines", {"final": 1, "qualifier": 1}), ("scroll down", "to the bottom", {"final": 2}),
+    ("circle the Save button", "please", {"final": 1, "courtesy": 1})])
 def test_short_words_after_an_early_close(first, rest, outcomes):
     async def go():
         w = World(busy=first == "stop")
@@ -545,6 +551,81 @@ def test_short_words_after_an_early_close(first, rest, outcomes):
         return w.speech.outcomes
 
     assert run(go()) == outcomes
+
+
+@pytest.mark.parametrize("rest", ["a little more", "a bit more", "a little bit more", "a lot more", "again",
+                                  "just a little", "quite a lot", "a few lines"])
+def test_more_of_the_same_scroll_is_not_a_second_request(rest):
+    async def go():
+        w = World()
+        await w.say("Scroll down")
+        await w.quiet(400)
+        await w.say(rest)
+        await w.quiet(1200)
+        await w.settle()
+        return w.ends()
+
+    assert run(go()) == [("final", "Scroll down"), ("cancelled", "")]
+
+
+def test_a_qualifier_is_kept_when_the_scroll_itself_was_not_accepted():
+    async def go():
+        w = World()
+
+        async def directed(text):
+            return text != "scroll down"
+        w.speech.directed = directed
+        await w.say("scroll down")
+        await w.quiet(400)
+        await w.say("in the sidebar")
+        await w.quiet(1200)
+        await w.settle()
+        return w.ends()
+
+    assert run(go())[-1] == ("final", "scroll down in the sidebar")
+
+
+@pytest.mark.parametrize("gap,finals", [(720, 1), (900, 2)])
+def test_more_after_a_whole_pause_scrolls_again(gap, finals):
+    async def go():
+        w = World()
+        await w.say("scroll down")
+        await w.quiet(gap)
+        await w.say("more")
+        await w.quiet(1200)
+        await w.settle()
+        return w.speech.outcomes["final"]
+
+    assert run(go()) == finals
+
+
+@pytest.mark.parametrize("gap,rest", [
+    (900, "Circle Cancel."), (900, "Delete it."), (900, "now close the window"), (400, "Circle Cancel."),
+    (400, "What does it do?")])
+def test_an_early_mark_does_not_swallow_the_next_request(gap, rest):
+    async def go():
+        w = World()
+        await w.say("Circle the Save button.")
+        await w.quiet(gap)
+        await w.say(rest)
+        await w.quiet(1200)
+        await w.settle()
+        return w.ends()
+
+    assert run(go()) == [("final", "Circle the Save button."), ("final", rest)]
+
+
+def test_a_mark_that_goes_on_keeps_its_sentence_break():
+    async def go():
+        w = World()
+        await w.say("Circle the Save button.")
+        await w.quiet(400)
+        await w.say("on the left")
+        await w.quiet(1200)
+        await w.settle()
+        return w.ends()
+
+    assert run(go())[-1] == ("final", "Circle the Save button. on the left")
 
 
 def test_button_stop_between_a_command_and_its_continuation():
@@ -723,12 +804,21 @@ def test_phrase_rules():
     for t in ("stop the music", "don't stop", "click the stop button", "bus stop", ""):
         assert not is_stop(t) and not retracts(t), t
     for t in ("Scroll… actually stop.", "scroll actually stop", "open settings, no, never mind", "scroll down. No stop!",
-              "scroll down, wait stop", "Scroll down. Stop."):
+              "scroll down, wait stop", "Scroll down. Stop.", "Scroll down, stop.", "Scroll down stop",
+              "Click Save, stop.", "scroll down please stop scrolling",
+              "Okay scroll down stop", "Scroll down a lot stop", "scroll down five lines stop"):
         assert retracts(t), t
     for t in ("find a route with no stop", "Find a route, no stop.", "click no cancel", "scroll down wait stop",
-              "Did it actually stop?", "book a non-stop"):
+              "Did it actually stop?", "book a non-stop",
+              "scroll down in the bus stop"):
         assert not retracts(t), t
     assert unclear("click no cancel") and unclear("scroll down wait stop") and not unclear("a route with no stop")
+    assert is_stop("Stop the task.") and is_stop("cancel that task") and not is_stop("stop the task manager")
+    for t in ("circle the Save button", "Okay, highlight the Help link please."):
+        assert complete_command(t), t
+    for t in ("circle the Save", "circle the button", "circle the Save button and", "circle the Save button...",
+              "circle the menu bar", "don't circle the Save button", "click the Save button"):
+        assert not complete_command(t), t
     assert stands_alone("then open mail") and not stands_alone("to the bottom") and not stands_alone("delete it")
     for t in ("Scroll down.", "scroll down a little more please", "Go back", "next tab"):
         assert complete_command(t), t

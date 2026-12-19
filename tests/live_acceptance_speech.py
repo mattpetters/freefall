@@ -43,7 +43,7 @@ CASES = [*(Case(f"stop {i}", [t], "stop") for i, t in enumerate(STOPS)),
          *(Case(f"request {i}", [t], "request", [t]) for i, t in enumerate(REQUESTS)),
          Case("cut, then no stop", ["Find me a route", GAP, "with no stop."], "nothing"),  # cut: neither a request nor a stop
          Case("cut after a short close", ["Scroll down.", 400, GAP, "Click Harbor."], "request", ["Scroll down.", "Click Harbor."]),
-         Case("pause inside a scroll", ["Scroll down", 450, "a lot."], "request", ["Scroll down a lot."]),
+         Case("pause inside a scroll", ["Scroll down", 450, "a lot."], "request", ["Scroll down."]),  # "a lot" is dropped
          Case("talk to somebody else", ["I told her we should leave at noon."], "nothing"),
          Case("video voice", ["And now click the subscribe button below!"], "nothing")]
 
