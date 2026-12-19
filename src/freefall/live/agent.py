@@ -20,7 +20,7 @@ import time
 import sys
 import uuid
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import Any
 
@@ -33,6 +33,7 @@ from ..types import Frame, ToolSpec
 from . import contracts as c
 from .base import LiveBackend, LiveEvent, Usage
 from .fast_commands import FastCommandParser
+from .history import is_bookmark, past
 from .local import ASK_DETAIL
 from .resolve import Found, Resolver
 from .targets import LocalTargetResolver, Snapshot
@@ -119,7 +120,7 @@ MARK_TTL_MS = 12_000
 MARKS = {"circle", "box", "arrow", "underline", "text", "clear"}
 
 # Fast commands. None of these four numbers is measured yet.
-MIC_UNCERTAINTY_US = 200_000  # arrival time, not capture time, until timed media (I2)
+MIC_UNCERTAINTY_US = 200_000  # arrival time, not capture time. With live_timeline the stamps are mapped instead
 FRAME_LAG_US = 300_000  # a frame may land between finding the target again and the last check
 SPEAKING_WAIT_S = 10.0  # how long ready input waits for the user to finish speaking
 TASK_WAIT_S = 30.0  # the same for a delegated task: SessionBrain stops its run when a command fails
@@ -295,6 +296,7 @@ class LiveAgent:
         self.hearing: asyncio.Task | None = None
         self.looking: asyncio.Task | None = None
         self.delegate: asyncio.Task | None = None  # waits for the delegated task. Cancelling it ends that task
+        self.answering: asyncio.Task | None = None  # an answer about an old picture (live_timeline)
         self.told: tuple[int, bool] | None = None  # (generation, paused) as the app last heard it
         self.spoken: set[str] = set()  # utterances whose start is traced
         self.mic_seq = self.mic_samples = 0
@@ -371,21 +373,38 @@ class LiveAgent:
         self.targets.clear()
         await self._publish()
 
-    def feed_audio(self, pcm: bytes) -> None:
-        """Client mic PCM16 24 kHz. Never blocks the receive loop."""
+    def feed_audio(self, pcm: bytes, ts: float = 0.0, seq: int = 0) -> None:
+        """Client mic PCM16 24 kHz, with the stamp and number of its media header. Never blocks the receive loop."""
         # Counted before the queue, so a chunk dropped by a full queue shows up as a gap.
-        ref = self._mic_ref(len(pcm) // 2) if self.fast and pcm else None
+        ref = None
+        if self.fast and pcm:
+            ref = self._mic_ref(len(pcm) // 2, ts, seq)
+            if ref is None:
+                return  # repeated or overtaken: its time was already reported lost
         try:
             self.audio_q.put_nowait((ref, pcm))
         except asyncio.QueueFull:
             pass
 
-    def _mic_ref(self, samples: int) -> c.AudioRef:
+    def _mic_ref(self, samples: int, ts: float = 0.0, seq: int = 0) -> c.AudioRef | None:
         now = self.clock.now_us()
-        span = c.Span(start_us=max(0, now - samples * 1_000_000 // c.MEDIA_RATE), end_us=now)
+        if self.s.history is not None:
+            placed = None
+            for ev in self.s.history.mic(seq, samples, ts, now):
+                if isinstance(ev, c.AudioRef):
+                    placed = ev.header
+                elif ev.reason is c.LossReason.SEQUENCE_GAP:
+                    self.mic_samples += 1  # the speech stream reports and handles the hole
+            if placed is None:
+                return None
+            # The brain's own count goes on, so switching the setting never looks like lost sound.
+            head = replace(placed, seq=self.mic_seq)
+        else:
+            span = c.Span(start_us=max(0, now - samples * 1_000_000 // c.MEDIA_RATE), end_us=now)
+            head = c.Header(session=self.s.id, source=c.Source.MIC, seq=self.mic_seq, span=span,
+                            uncertainty_us=MIC_UNCERTAINTY_US, basis=c.Basis.RECEIPT, received_us=now)
         ref = c.AudioRef(
-            header=c.Header(session=self.s.id, source=c.Source.MIC, seq=self.mic_seq, span=span,
-                            uncertainty_us=MIC_UNCERTAINTY_US, basis=c.Basis.RECEIPT, received_us=now),
+            header=head,
             rate=c.MEDIA_RATE, first_sample=self.mic_samples, samples=samples)
         self.mic_seq += 1
         self.mic_samples += samples
@@ -497,6 +516,8 @@ class LiveAgent:
                 if ev.state is c.InterruptState.SUSPECTED and (self.looking is None or self.looking.done()):
                     self.looking = self._watch(self._look_around())
         else:
+            if s.history is not None:
+                s.history.hear(ev)
             if ev.utterance_id not in self.spoken and ev.state is not c.SpeechState.CANCELLED:
                 self.spoken.add(ev.utterance_id)
                 s.trace(TraceKind.SPEECH_START, ev)
@@ -564,6 +585,8 @@ class LiveAgent:
         if speech.generation != self.backend.current:
             s.trace(TraceKind.CANCEL, speech, outcome=Outcome.REJECTED, reason=c.Reason.STALE_GENERATION)
             return
+        if s.history is not None and await self._about_the_past(speech):
+            return
         with stopwatch() as took:
             intent = self.parser.parse(speech)
         s.trace(TraceKind.INTENT, intent, duration_us=took.us, route="grammar",
@@ -576,20 +599,104 @@ class LiveAgent:
             self.backend.clarification = None  # a whole request, so no answer to an earlier question
         await s.emit("live.transcript", role="user", text=speech.text[-400:], final=True)
         if isinstance(intent, c.Intent):
-            t = asyncio.create_task(self._run_fast(speech, intent))
-            self.tasks.add(t)
-            t.add_done_callback(self.tasks.discard)
+            self._start(self._run_fast(speech, intent))
         elif intent.reason is c.Reason.STOP:
             await s.stop(heard=True)
         elif intent.reason is c.Reason.INCOMPLETE and not speech.complete:
             self.backend.ask(speech.text)
             await self._notice(ASK_DETAIL)
 
-    async def _run_fast(self, speech: c.SpeechUpdate, intent: c.Intent) -> None:
+    def _start(self, work) -> asyncio.Task:
+        """Work for the user's request. Stop, takeover and correction cancel it."""
+        t = asyncio.create_task(work)
+        self.tasks.add(t)
+        t.add_done_callback(self.tasks.discard)
+        return t
+
+    # ------------------------------------------------- the past (live_timeline)
+    async def _about_the_past(self, speech: c.SpeechUpdate) -> bool:
+        """Handle "Mark." and requests about the moment when something was said. False: not one of those.
+
+        What the old screen showed only names the target or answers the question. Where
+        something is now comes from the newest frame alone."""
+        s = self.s
+        if is_bookmark(speech.text):
+            await self._heard_request(speech)
+            await self._notice("OK. You can ask about this moment.")
+            return True
+        asked = past(speech.text)
+        if asked is None or not speech.complete:
+            return False
+        said, rest = asked
+        with stopwatch() as took:
+            intent = self.parser.parse(replace(speech, text=rest))
+        if isinstance(intent, c.Abstention) and intent.reason is not c.Reason.INCOMPLETE:
+            return False  # a stop, or a command not to do something
+        acts = isinstance(intent, c.Intent) and intent.kind is not c.IntentKind.PLAN
+        s.trace(TraceKind.INTENT, intent, duration_us=took.us, route="grammar",
+                generation=speech.generation, utterance_id=speech.utterance_id)
+        await self._heard_request(speech)
+        if acts and speech.text in self.backend.doubtful:  # the planner could only use the screen as it is now
+            await self._notice("Was that for me? Nothing was sent. Please ask again.")
+            return True
+        if isinstance(intent, c.Abstention) or (acts and not intent.target):
+            await self._notice("What about that moment? Please ask again in one sentence.")
+            return True
+        with stopwatch() as took:
+            when = s.history.when(said, speech.utterance_id)
+            seen = when
+            if s.guard_tripped():
+                seen = c.Abstention(reason=c.Reason.PRIVACY)
+            elif not isinstance(when, c.Abstention):
+                seen = s.history.timeline.shown(*when)
+        s.trace(TraceKind.LOOKUP, seen, duration_us=took.us, route="timeline",
+                generation=speech.generation, utterance_id=speech.utterance_id,
+                **({"frame_id": seen.header.id} if isinstance(seen, c.Evidence) else {}))
+        if isinstance(when, c.Abstention):
+            await self._notice("You said that more than once. Which moment do you mean?" if when.candidates else
+                               "I don't know when you said that. What do you need from the screen as it is now?")
+        elif isinstance(seen, c.Abstention):
+            await self._notice("I can't tell what was on screen then. What do you need from the screen as it is now?")
+        elif acts:
+            self._start(self._run_fast(speech, intent, seen))
+        else:
+            self.answering = self._start(self._answer_past(speech, seen))
+        return True
+
+    async def _heard_request(self, speech: c.SpeechUpdate) -> None:
+        self.user_text = speech.text
+        self.backend.clarification = None  # a request of its own, so no answer to an earlier question
+        await self.s.emit("live.transcript", role="user", text=speech.text[-400:], final=True)
+
+    async def _answer_past(self, speech: c.SpeechUpdate, seen: c.Evidence) -> None:
+        kept = self.s.history.timeline.frame(seen.header.id) if self.s.history else None
+        try:
+            if not isinstance(kept, tuple):
+                raise LookupError
+            with Image.open(BytesIO(kept[1])) as im:
+                frame = Frame(kept[1], im.width, im.height, 0.0, seq=kept[0].header.seq)
+            answer = await self.backend.answer_past(speech.text, frame)
+        except Exception as exc:
+            self.metrics.errors.append(type(exc).__name__)
+            answer = "I couldn't look at that moment. Please ask again."
+        if speech.generation == self.backend.current:
+            await self._notice(answer[:400] or "I can't tell from what was on screen then.")
+
+    def forget(self) -> bool:
+        """The memory was cleared. What was read from the screen goes too. True if an answer was cut off."""
+        self.targets.clear()
+        cut = self.answering is not None and self.answering.cancel()
+        self.answering = None
+        return cut
+
+    async def say_forgotten(self) -> None:
+        await self._notice("I no longer have that moment of the screen. Please ask about what you see now.")
+
+    async def _run_fast(self, speech: c.SpeechUpdate, intent: c.Intent, seen: c.Evidence | None = None) -> None:
         """Do one simple command, and never end without a word."""
         self.sending: Ticket | None = None
         try:
-            await self._do_fast(speech, intent)
+            await self._do_fast(speech, intent, seen)
         except Exception as exc:
             self.metrics.errors.append(type(exc).__name__)  # its message could quote a label
             sent = self.sending and self.sending.sent_t and self.sending.reason is None
@@ -601,8 +708,8 @@ class LiveAgent:
         for the app before that, however many attempts and new frames came in between."""
         return self.s.switched_us >= speech.header.span.start_us
 
-    async def _do_fast(self, speech: c.SpeechUpdate, intent: c.Intent) -> None:
-        """It acts at most once: only a refused attempt is repeated."""
+    async def _do_fast(self, speech: c.SpeechUpdate, intent: c.Intent, seen: c.Evidence | None = None) -> None:
+        """It acts at most once: only a refused attempt is repeated. `seen`: the past screen that names the target."""
         s, kind = self.s, intent.kind
         async with self.act_lock:
             if kind is not c.IntentKind.MARK and not await s.reconcile():
@@ -614,7 +721,7 @@ class LiveAgent:
                     break  # for good: a later attempt would act in the new app
                 proposal = None
                 if intent.target:
-                    proposal = await self._find(intent)
+                    proposal = await self._find(intent, seen)
                     if isinstance(proposal, c.Abstention):
                         reason, n = proposal.reason, proposal.candidates
                         if reason is c.Reason.UNAVAILABLE and not n:
@@ -646,6 +753,9 @@ class LiveAgent:
                 reason = ticket.reason
             if self.switched_since(speech):
                 await self._notice("The app in front changed. Nothing was sent. Please ask again.")
+            elif seen and not found:  # the planner sees only the present, so it could only guess
+                await self._notice("I can't match what was there then to the screen as it is now. Nothing was sent. "
+                                   "What should I use instead?")
             elif found or not intent.target:
                 await self._notice("The screen changed before I could do that. Nothing was sent. Please ask again.")
             elif reason in (c.Reason.TARGET_CHANGED, c.Reason.EXPIRED):
@@ -654,12 +764,17 @@ class LiveAgent:
                 # Nothing was sent. The planner can see what accessibility does not list.
                 self.backend.plan(speech.text, speech.generation)
 
-    async def _find(self, intent: c.Intent) -> c.TargetProposal | c.Abstention:
+    async def _find(self, intent: c.Intent, seen: c.Evidence | None = None) -> c.TargetProposal | c.Abstention:
         newest = self.s.newest_ref()
         if newest is None:
             return c.Abstention(reason=c.Reason.UNAVAILABLE)
+        if seen:  # the frames that showed that picture, as far as their elements were read
+            ids = tuple(i for i in seen.source_ids if self.targets.knows(i))
+            if not ids:
+                return c.Abstention(reason=c.Reason.GAP)
+            seen = replace(seen, source_ids=ids)
         with stopwatch() as took:
-            result = await self.targets.propose(intent, newest)
+            result = await self.targets.propose(intent, newest, seen)
         self.s.trace(TraceKind.BIND, result, duration_us=took.us, generation=intent.generation, intent_id=intent.id)
         return result
 

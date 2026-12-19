@@ -24,6 +24,7 @@ from ..providers import get_provider
 from ..tasks import TaskStore
 from ..elements import ElementStore, window_number
 from ..live import contracts as c
+from ..live.history import ScreenHistory
 from ..live.targets import Snapshot
 from ..live.trace import TraceWriter
 from ..types import Frame
@@ -34,7 +35,7 @@ MODES = {"dry-run", "background", "drive"}
 CAP_SETTINGS = "live.settings.v1"  # the app shows and changes the experimental switches
 CAP_FENCE = "live.dispatchFence.v1"  # the app checks the generation itself and reports interrupted commands
 AX_LIMIT = 300  # AXSearch.elements stops here, so a longer list may be cut
-# Frames and sound are timed by their arrival until timed media is wired in (checkpoint I2).
+# Frames and sound are timed by their arrival, unless live_timeline runs and maps the client's stamps.
 # ponytail: a guess at encoding plus transport, not a measurement.
 RECEIPT_UNCERTAINTY_US = 200_000
 
@@ -112,6 +113,7 @@ class Session:
         self.unsettled = {}  # cmd_id -> line: Live input sent, with no result yet
         self.frame_refs = {}  # seq -> (place, FrameRef), only while fast commands run
         self.frame_place = None
+        self.history = None  # live.history.ScreenHistory, only while live_timeline runs (sync_history)
         self.geometry_rev = self.target_rev = 0
         self.switched_us = -1  # when target_rev last changed
         self.telemetry = None  # also set by the bench for planner runs
@@ -239,6 +241,11 @@ class Session:
             local = hasattr(self.live.backend, "filters_speech") if self.live else False
             why = c.Reason.MISSING if local else c.Reason.UNSUPPORTED
             states[c.FAST_COMMANDS] = ("ready", "") if self.live is None else ("unavailable", why.value)
+        if self.history is not None:
+            states[c.TIMELINE] = ("on", "")
+        elif self.live_request.allowed[c.TIMELINE]:  # only fast commands ask it anything, so it runs with them or not at all
+            state = states.get(c.FAST_COMMANDS)
+            states[c.TIMELINE] = state if state and state[0] != "on" else ("unavailable", c.Reason.MISSING.value)
         await self.emit("live.settings", **live_report(self.live_request, states))
 
     async def change_settings(self, data):
@@ -247,15 +254,45 @@ class Session:
         except ValueError:
             request = self.live_request  # no report could answer it: keep what runs
         if request.rev > self.live_request.rev:
-            self.live_request = request
+            self.live_request, cut = request, False
+            if not (request.allowed[c.TIMELINE] and request.allowed[c.FAST_COMMANDS]):
+                cut = self.drop_history()  # before anything that waits
             if self.live is not None:
                 await self.live.use_fast(request.allowed[c.FAST_COMMANDS])
+            self.sync_history()
+            if cut:
+                await self.live.say_forgotten()
         await self.report_settings()
 
+    # --------------------------------------------------------- screen history
+    def sync_history(self):
+        """Start or end the memory of the last seconds of the screen, as the settings and Live allow."""
+        if (self.live_request.allowed[c.TIMELINE] and self.live is not None and self.live.fast
+                and not self.guard_tripped()):
+            if self.history is None:
+                self.history = ScreenHistory(self.id, c.SessionMicros(self.clock),
+                                             stamp_at_end=c.CAP_TIMED_MEDIA not in self.capabilities)
+        else:
+            self.drop_history()
+
+    def forget(self):
+        """Clear the memory at once: guard trip, another app in front, another display, stop.
+        True if that cut off an answer about it."""
+        if self.history is None:
+            return False
+        self.history.clear()
+        return self.live is not None and self.live.forget()
+
+    def drop_history(self):
+        cut = self.forget()
+        self.history = None
+        return cut
+
     # ------------------------------------------------- frames as contract events
-    def frame_ref(self, f):
+    def frame_ref(self, f, header=None):
         """The identity of one admitted frame. Asking again gives the same one, unless
-        its metadata arrived in between and showed that the capture area had changed."""
+        its metadata arrived in between and showed that the capture area had changed.
+        `header`: its mapped capture time. Without one the arrival time stands in."""
         m = f.meta
         place = (f.width, f.height, m.get("display"), m.get("scale"), str(m.get("region")), m.get("windows"))
         if "scale" not in m and self.frame_place and self.frame_place[:2] == place[:2]:
@@ -265,11 +302,16 @@ class Session:
             return known[1]
         if place != self.frame_place:
             self.geometry_rev += 1
+            if self.frame_place and place[2] != self.frame_place[2]:
+                self.forget()  # another display
             self.frame_place = place
         at = c.to_us(f.t)
+        if known:
+            header = known[1].header  # when it was captured does not change
         ref = c.FrameRef(
-            header=c.Header(session=self.id, source=c.Source.SCREEN, seq=f.seq, span=c.Span(start_us=at, end_us=at),
-                            uncertainty_us=RECEIPT_UNCERTAINTY_US, basis=c.Basis.RECEIPT, received_us=at),
+            header=header or c.Header(
+                session=self.id, source=c.Source.SCREEN, seq=f.seq, span=c.Span(start_us=at, end_us=at),
+                uncertainty_us=RECEIPT_UNCERTAINTY_US, basis=c.Basis.RECEIPT, received_us=at),
             width=f.width, height=f.height, display_id=m.get("display") or 0,
             geometry_rev=self.geometry_rev,
             target_rev=known[1].target_rev if known else self.target_rev)  # late metadata does not renew a picture
@@ -318,7 +360,7 @@ class Session:
         if kind == 2 and self.live is not None:
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
-            self.live.feed_audio(payload)
+            self.live.feed_audio(payload, ts, seq)
             return
         if kind == 2:
             if len(payload) % 2 or len(self.audio) + len(payload) > 24000 * 2 * 120:
@@ -343,6 +385,13 @@ class Session:
             # (the capture region changed) needs fresh window rects.
             g = self.frame_guard
             work = None
+            if g.tripped:
+                self.forget()  # now, not when the task below gets its turn
+            elif self.history is not None:  # nobody may say later what was on screen here
+                now = c.to_us(self.clock.now())
+                self.history.timeline.add(c.Loss(
+                    session=self.id, source=c.Source.SCREEN, count=1, reason=c.LossReason.PRIVACY,
+                    span=c.Span(start_us=max(0, now - RECEIPT_UNCERTAINTY_US), end_us=now)))
             if g.tripped and not self.guard_stopped:
                 self.guard_stopped = True
                 work = self.stop_for_guard()
@@ -355,7 +404,7 @@ class Session:
                     work.close()  # no event loop (unit tests)
             return
         prev = self.ring.newest()
-        self.ring.push(
+        frame = self.ring.push(
             Frame(
                 payload,
                 w,
@@ -366,7 +415,10 @@ class Session:
             ),
             seq=seq,
         )
-        if self.live is not None and self.live.fast:
+        if self.history is not None:  # only past the guard
+            ref = self.frame_ref(frame, self.history.frame_header(seq, ts, c.to_us(frame.t)))
+            self.history.timeline.add_frame(ref, payload)
+        elif self.live is not None and self.live.fast:
             self.newest_ref()  # fix its revisions now, not when someone asks
 
     def guard_tripped(self):
@@ -407,7 +459,9 @@ class Session:
                             }
                         )
                         if self.live is not None and self.live.fast and f is self.ring.newest():
-                            self.frame_ref(f)
+                            ref = self.frame_ref(f)
+                            if self.history is not None:
+                                self.history.timeline.revise(ref)
             case "input.audio.end":
                 # Always consume this recording, including on cancellation or
                 # overlap. Otherwise the next utterance inherits old audio.
@@ -432,6 +486,8 @@ class Session:
                 if not self.target_app and "frontmost_app" in d and d["frontmost_app"] != self.state.get("frontmost_app"):
                     self.target_rev += 1  # input would reach another app now
                     self.switched_us = c.to_us(self.clock.now())
+                    if self.forget():
+                        await self.live.say_forgotten()
                 self.state.update(d)
                 if "drive_consent" in d:
                     self.consent = d["drive_consent"] is True
@@ -656,12 +712,14 @@ class Session:
             await self.emit("live.state", on=False, provider=backend.name, error=why)
             raise LiveStartError(why) from exc
         self.live = agent
+        self.sync_history()
         self.audio.clear()
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
         await self.report_settings()
         await self.label("Listening")
 
     async def live_stop(self, *, notify=True):
+        self.drop_history()
         agent, self.live = self.live, None
         if agent is not None:
             await agent.close()
@@ -731,6 +789,7 @@ class Session:
 
     async def stop(self, notify=True, *, why=c.InterruptKind.STOP, heard=False):
         """`heard`: the speech stream ended the work already and keeps what was said next."""
+        self.forget()
         self.stopping = True
         self.audio.clear()
         if self.live is not None:
@@ -751,6 +810,7 @@ class Session:
 
     async def close(self):
         self.ws = None  # the socket is gone: nothing that ends now may write to it
+        self.drop_history()
         await self.stop(False)
         await self.live_stop(notify=False)
         if self.capture:
